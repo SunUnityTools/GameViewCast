@@ -1,5 +1,9 @@
 # Android 查看器
 
+[下载 1.2.0 签名 APK](https://github.com/sunlichao123/GameViewCast/releases/download/v1.2.0/GameViewCast-1.2.0.apk)。安装后在 Unity 点 **开始投屏 → 绑定手机**，用 App 扫码一次即可自动重连。详见[操作指南](../Packages/com.sun.game-view-cast/README.md)。
+
+## 本地构建
+
 打开仓库根目录，在 Windows 当前用户的 PowerShell 7 下运行以下命令。
 
 ```powershell

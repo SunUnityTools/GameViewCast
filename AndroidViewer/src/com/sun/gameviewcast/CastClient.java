@@ -11,22 +11,29 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.Proxy;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.util.ArrayDeque;
 import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 /** One frame poll and one independent, ordered touch stream per connection. */
 final class CastClient {
     interface Listener {
         void onFrame(Bitmap bitmap, boolean canTouch);
         void onStatus(String message);
+        default void onPaired(String binding) { }
     }
 
     private static final String OCTET = "(0|[1-9][0-9]{0,2})";
-    private static final Pattern ENDPOINT = Pattern.compile("http://" + OCTET + "\\." + OCTET
+    private static final Pattern ENDPOINT = Pattern.compile("(?:http|gvc)://" + OCTET + "\\." + OCTET
             + "\\." + OCTET + "\\." + OCTET + ":([1-9][0-9]{0,4})/([0-9a-f]{32})/?");
     private static final Pattern FRAME_ID = Pattern.compile("[0-9a-zA-Z_-]{1,128}");
+    private static final Pattern CHALLENGE = Pattern.compile("[0-9a-f]{32}");
 
     static String normalize(String raw) {
         if (raw == null || raw.length() > 256) return null;
@@ -40,15 +47,32 @@ final class CastClient {
         return value.endsWith("/") ? value : value + "/";
     }
 
+    static boolean isBinding(String normalized) {
+        return normalized != null && normalized.startsWith("gvc://");
+    }
+
+    static String address(String normalized) {
+        int start = normalized.indexOf("://") + 3;
+        return normalized.substring(start, normalized.indexOf('/', start));
+    }
+
+    static String withAddress(String binding, String host) {
+        if (!isBinding(binding) || host == null) return null;
+        return normalize("gvc://" + host.trim() + binding.substring(binding.indexOf('/', 6)));
+    }
+
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final String base;
+    private final String endpoint, origin;
+    private final boolean pairing;
     private final Listener listener;
     private volatile Session current;
     private volatile String screenQuery = "";
 
     CastClient(String normalizedUrl, Listener listener) {
-        base = normalize(normalizedUrl);
-        if (base == null || listener == null) throw new IllegalArgumentException();
+        endpoint = normalize(normalizedUrl);
+        if (endpoint == null || listener == null) throw new IllegalArgumentException();
+        origin = "http://" + address(endpoint) + "/";
+        pairing = isBinding(endpoint);
         this.listener = listener;
     }
 
@@ -85,15 +109,34 @@ final class CastClient {
         if (session != null) session.enqueue(phase, x, y);
     }
 
-    private HttpURLConnection open(String path, int timeout) throws IOException {
-        HttpURLConnection c = (HttpURLConnection) new URL(base + path).openConnection(Proxy.NO_PROXY);
+    private HttpURLConnection open(String url, int timeout) throws IOException {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection(Proxy.NO_PROXY);
         c.setInstanceFollowRedirects(false);
         c.setUseCaches(false);
         c.setConnectTimeout(timeout);
         c.setReadTimeout(timeout);
         c.setRequestProperty("Accept-Encoding", "identity");
         c.setRequestProperty("X-Cast-Client", "android");
+        c.setRequestProperty("X-Cast-HD", "1");
         return c;
+    }
+
+    // A gvc:// binding is a local credential. Only the current session proof goes on the wire.
+    private String sessionUrl(String challenge) throws IOException {
+        if (challenge == null || !CHALLENGE.matcher(challenge).matches()) throw new IOException();
+        try {
+            Matcher m = ENDPOINT.matcher(endpoint);
+            if (!pairing || !m.matches()) throw new IOException();
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(m.group(6).getBytes(StandardCharsets.US_ASCII), "HmacSHA256"));
+            byte[] proof = mac.doFinal(("gvc-v1:" + challenge).getBytes(StandardCharsets.US_ASCII));
+            final String hex = "0123456789abcdef";
+            StringBuilder url = new StringBuilder(origin);
+            for (byte b : proof) url.append(hex.charAt((b >> 4) & 15)).append(hex.charAt(b & 15));
+            return url.append('/').toString();
+        } catch (GeneralSecurityException e) {
+            throw new IOException("Unable to authenticate");
+        }
     }
 
     private static final class Point {
@@ -112,17 +155,23 @@ final class CastClient {
         final Thread controls = new Thread(this::sendInputs, "Cast touch");
         volatile HttpURLConnection polling;
         volatile boolean allowed;
-        byte[] jpeg = new byte[0];
+        volatile String base = pairing ? null : endpoint;
+        byte[] encoded = new byte[0];
         String since = "0";
 
         // Guarded by CastClient.this. Only the newest decoded frame waits for the UI.
         Bitmap pending;
-        boolean scheduled;
+        boolean scheduled, confirmed, notified;
         String status = "正在连接 Unity…", hint = "", shown;
         final Runnable deliver = () -> {
             synchronized (CastClient.this) {
                 if (current != this) return;
                 scheduled = false;
+                if (confirmed && !notified) {
+                    notified = true;
+                    listener.onPaired(endpoint);
+                    if (current != this) return;
+                }
                 Bitmap image = pending;
                 pending = null;
                 if (image != null) listener.onFrame(image, allowed);
@@ -164,26 +213,49 @@ final class CastClient {
             }
         }
 
+        void authenticate() throws IOException {
+            HttpURLConnection c = open(origin + "cast/challenge", 2500);
+            polling = c;
+            try {
+                if (current != this || c.getResponseCode() != 200) throw new IOException();
+                base = sessionUrl(c.getHeaderField("X-Cast-Challenge"));
+            } finally {
+                polling = null;
+                c.disconnect();
+            }
+        }
+
         void poll() {
             int retry = 350;
-            publish(null, "正在连接 Unity…");
+            publish(null, pairing ? "正在连接 " + address(endpoint) + "…" : "正在连接 Unity…");
             while (current == this) {
                 boolean expired = false;
                 try {
-                    HttpURLConnection c = open("frame?id=" + id + "&since=" + since + screenQuery, 4000);
+                    if (base == null) authenticate();
+                    if (current != this) return;
+                    HttpURLConnection c = open(base + "frame?id=" + id + "&since=" + since + screenQuery, 4000);
                     polling = c;
                     try {
                         if (current != this) return;
                         int code = c.getResponseCode();
                         expired = code == 404;
                         if (code != 200 && code != 204) throw new IOException();
+                        if (pairing && !confirmed) {
+                            if (!"1".equals(c.getHeaderField("X-Cast-Paired"))) throw new IOException();
+                            synchronized (CastClient.this) {
+                                if (current != this) return;
+                                confirmed = true;
+                                schedule();
+                            }
+                        }
                         boolean input = "touch".equals(c.getHeaderField("X-Cast-Input"));
                         if (code == 204) {
-                            // A toggle may wake a long poll before a new JPEG exists. Fetch the
-                            // current frame again so the UI receives the new permission with it.
+                            // Idle UI frames can stay visible indefinitely. A permission change
+                            // still needs one full frame to refresh the touch controls.
                             if (input != allowed) since = "0";
                             if (!input) disable();
-                            publish(null, "等待 Unity 画面…");
+                            if (!"1".equals(c.getHeaderField("X-Cast-Unchanged")))
+                                publish(null, "等待 Unity 画面…");
                         } else {
                             String next = c.getHeaderField("X-Frame-Id");
                             if (next == null || !FRAME_ID.matcher(next).matches()) throw new IOException();
@@ -202,8 +274,12 @@ final class CastClient {
                     if (current != this) return;
                     disable();
                     since = "0";
-                    publish(null, expired ? "投屏链接失效，请重新扫码" : "连接中断，正在重连…");
-                    try { Thread.sleep(expired ? 5000 : retry); }
+                    if (pairing) {
+                        base = null;
+                        publish(null, expired ? "绑定未生效，正在重试…\n请确认 Unity 已绑定这台手机"
+                                : "正在重连 " + address(endpoint) + "\n请确认 Unity 已开始投屏");
+                    } else publish(null, expired ? "投屏链接失效，请重新扫码" : "连接中断，正在重连…");
+                    try { Thread.sleep(!pairing && expired ? 5000 : retry); }
                     catch (InterruptedException stopped) { return; }
                     retry = Math.min(4000, retry * 2);
                 }
@@ -213,22 +289,23 @@ final class CastClient {
         Bitmap decode(HttpURLConnection c) throws IOException {
             int length = c.getContentLength();
             if (length < 4 || length > 12 * 1024 * 1024) throw new IOException();
-            if (jpeg.length < length) jpeg = new byte[(length + 65535) & ~65535];
+            if (encoded.length < length) encoded = new byte[(length + 65535) & ~65535];
             try (InputStream in = c.getInputStream()) {
                 for (int pos = 0; pos < length;) {
                     if (current != this) throw new IOException();
-                    int n = in.read(jpeg, pos, length - pos);
+                    int n = in.read(encoded, pos, length - pos);
                     if (n <= 0) throw new EOFException();
                     pos += n;
                 }
             }
             BitmapFactory.Options opts = new BitmapFactory.Options();
             opts.inJustDecodeBounds = true;
-            BitmapFactory.decodeByteArray(jpeg, 0, length, opts);
-            if (!"image/jpeg".equals(opts.outMimeType) || opts.outWidth <= 0 || opts.outHeight <= 0
-                    || opts.outWidth > 2560 || opts.outHeight > 2560) throw new IOException();
+            BitmapFactory.decodeByteArray(encoded, 0, length, opts);
+            if (!("image/jpeg".equals(opts.outMimeType) || "image/png".equals(opts.outMimeType))
+                    || opts.outWidth <= 0 || opts.outHeight <= 0 || opts.outWidth > 4096
+                    || opts.outHeight > 4096 || opts.outWidth * opts.outHeight > 10000000) throw new IOException();
             opts.inJustDecodeBounds = false;
-            Bitmap image = BitmapFactory.decodeByteArray(jpeg, 0, length, opts);
+            Bitmap image = BitmapFactory.decodeByteArray(encoded, 0, length, opts);
             if (image == null) throw new IOException();
             return image;
         }
@@ -322,7 +399,9 @@ final class CastClient {
         int post(Point p) {
             HttpURLConnection c = null;
             try {
-                c = open("input?id=" + id + "&seq=" + (++sequence) + "&phase=" + p.phase
+                String session = base;
+                if (session == null) return -1;
+                c = open(session + "input?id=" + id + "&seq=" + (++sequence) + "&phase=" + p.phase
                         + "&x=" + p.x + "&y=" + p.y, 750);
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);

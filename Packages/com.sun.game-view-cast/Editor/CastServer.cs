@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 
@@ -14,6 +15,7 @@ namespace GameViewCast
     {
         public int X, Y;
         public string Phase;
+        internal bool Paired;
     }
 
     // HTTP preview is read-only by default. No Unity calls run on the network threads.
@@ -25,16 +27,18 @@ namespace GameViewCast
             public long Seen, LastSequence;
             public long ScreenSeen, ScreenOrder;
             public int Width, Height;
+            public bool Paired, HD;
         }
 
         const int MaxClients = 16;
         const int TimeoutMs = 5000;
         const int GestureTimeoutMs = 2000;
         const int MaxTouches = 128;
+        const int PairingTimeoutMs = 90000;
         const string InputHeader = "X-Cast-Input: touch\r\n";
         readonly TcpListener listener;
         readonly Thread acceptThread;
-        readonly string host, root;
+        readonly string host, root, challenge;
         readonly byte[] page;
         readonly object gate = new object();
         readonly HashSet<TcpClient> clients = new HashSet<TcpClient>();
@@ -47,9 +51,12 @@ namespace GameViewCast
         long screenOrder;
         string frameId;
         byte[] frame;
+        bool framePng, frameRequiresHD;
+        string pairedKey, pairedRoot, pendingKey, pendingRoot;
+        long pendingUntil;
         bool inputEnabled;
         Viewer gestureOwner;
-        CastTouch lastTouch;
+        CastTouch lastTouch, delivered;
         long lastTouchTime;
 
         public string Error => error;
@@ -64,6 +71,9 @@ namespace GameViewCast
 
             host = ip + ":" + port.ToString(CultureInfo.InvariantCulture);
             root = "/" + token + "/";
+            byte[] nonce = new byte[16];
+            using (var random = RandomNumberGenerator.Create()) random.GetBytes(nonce);
+            challenge = Hex(nonce);
             page = Encoding.UTF8.GetBytes(html);
             listener = new TcpListener(ip, port);
             acceptThread = new Thread(Accept) { IsBackground = true, Name = "Game View Cast listener" };
@@ -89,6 +99,86 @@ namespace GameViewCast
                     return viewers.Count;
                 }
             }
+        }
+
+        // All viewers share one frame. Downgrade as soon as a legacy viewer arrives.
+        internal bool SupportsHD
+        {
+            get
+            {
+                lock (gate)
+                {
+                    RemoveInactiveViewers(timer.ElapsedMilliseconds);
+                    foreach (var viewer in viewers) if (!viewer.HD) return false;
+                    return viewers.Count > 0;
+                }
+            }
+        }
+
+        static string Hex(byte[] bytes) => BitConverter.ToString(bytes).Replace("-", "").ToLowerInvariant();
+
+        // The long-lived secret is shared out of band via QR. Only a session-scoped
+        // bearer URL travels over HTTP, which still requires a trusted local network.
+        string PairRoot(string key)
+        {
+            if (key == null || key.Length != 32) throw new ArgumentException("Invalid pairing key.");
+            foreach (char c in key)
+                if (!(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f'))
+                    throw new ArgumentException("Invalid pairing key.");
+            using (var mac = new HMACSHA256(Encoding.ASCII.GetBytes(key)))
+                return "/" + Hex(mac.ComputeHash(Encoding.ASCII.GetBytes("gvc-v1:" + challenge))) + "/";
+        }
+
+        internal string PairedKey { get { lock (gate) return pairedKey; } }
+        internal bool PairingPending { get { lock (gate) return Pending(); } }
+
+        internal void ConfigurePairing(string savedKey)
+        {
+            if (string.IsNullOrEmpty(savedKey)) savedKey = null;
+            string path = savedKey == null ? null : PairRoot(savedKey);
+            lock (gate) ReplacePairing(savedKey, path);
+        }
+
+        internal void BeginPairing(string key)
+        {
+            string path = PairRoot(key);
+            lock (gate)
+            {
+                pendingKey = key;
+                pendingRoot = path;
+                pendingUntil = timer.ElapsedMilliseconds + PairingTimeoutMs;
+            }
+        }
+
+        internal void CancelPairing()
+        {
+            lock (gate) pendingKey = pendingRoot = null;
+        }
+
+        bool Pending()
+        {
+            if (timer.ElapsedMilliseconds >= pendingUntil) pendingKey = pendingRoot = null;
+            return pendingKey != null;
+        }
+
+        void ReplacePairing(string key, string path)
+        {
+            pendingKey = pendingRoot = null;
+            if (pairedKey == key) return;
+            pairedKey = key;
+            pairedRoot = path;
+            viewers.RemoveAll(v => v.Paired);
+            if (gestureOwner?.Paired == true) gestureOwner = null;
+            touches.RemoveAll(t => t.Paired);
+            // Preserve any queued ordinary viewer input, but cancel a bound finger
+            // already delivered to the game before another gesture can start.
+            if (delivered.Paired && (delivered.Phase == "down" || delivered.Phase == "move"))
+            {
+                delivered.Phase = "cancel";
+                delivered.Paired = false;
+                touches.Insert(0, delivered);
+            }
+            Monitor.PulseAll(gate);
         }
 
         // A valid Android report leases control for five seconds. Frame-only polling
@@ -120,6 +210,7 @@ namespace GameViewCast
                     if (stopped || value == inputEnabled) return;
                     inputEnabled = value;
                     gestureOwner = null;
+                    delivered = default;
                     touches.Clear();
                     Monitor.PulseAll(gate); // Advertise the change even on an idle frame.
                 }
@@ -136,17 +227,17 @@ namespace GameViewCast
                     touch = default;
                     return false;
                 }
-                touch = touches[0];
+                delivered = touch = touches[0];
                 touches.RemoveAt(0);
                 return true;
             }
         }
 
         // All viewer and gesture bookkeeping below runs with gate held.
-        Viewer FindViewer(string id)
+        Viewer FindViewer(string id, bool paired)
         {
             foreach (Viewer viewer in viewers)
-                if (viewer.Id == id) return viewer;
+                if (viewer.Id == id && viewer.Paired == paired) return viewer;
             return null;
         }
 
@@ -156,15 +247,16 @@ namespace GameViewCast
                 if (now - viewers[i].Seen >= TimeoutMs) viewers.RemoveAt(i);
         }
 
-        void RegisterViewer(string id, int width, int height)
+        void RegisterViewer(string id, int width, int height, bool paired, bool hd)
         {
             long now = timer.ElapsedMilliseconds;
             RemoveInactiveViewers(now);
-            var viewer = FindViewer(id);
-            if (viewer == null) viewer = new Viewer { Id = id };
+            var viewer = FindViewer(id, paired);
+            if (viewer == null) viewer = new Viewer { Id = id, Paired = paired };
             else viewers.Remove(viewer);
             if (viewers.Count >= 2 * MaxClients) viewers.RemoveAt(0);
             viewer.Seen = now;
+            viewer.HD = hd;
             if (width >= 240 && width <= 4096 && height >= 240 && height <= 4096 &&
                 width * height <= 10000000)
             {
@@ -186,15 +278,17 @@ namespace GameViewCast
             gestureOwner = null;
         }
 
-        string ReceiveTouch(string id, long seq, CastTouch touch)
+        string ReceiveTouch(string route, string id, long seq, CastTouch touch)
         {
             lock (gate)
             {
+                touch.Paired = route != root;
+                if (touch.Paired && route != pairedRoot) return "404 Not Found";
                 if (!inputEnabled || stopped) return "403 Forbidden";
                 long now = timer.ElapsedMilliseconds;
                 CancelExpiredGesture(now);
                 RemoveInactiveViewers(now);
-                Viewer viewer = FindViewer(id);
+                Viewer viewer = FindViewer(id, touch.Paired);
                 if (viewer == null) return "403 Forbidden";
                 if (seq <= viewer.LastSequence) return "409 Conflict";
                 viewer.LastSequence = seq;
@@ -222,14 +316,18 @@ namespace GameViewCast
             }
         }
 
-        // Ownership of the completed JPEG transfers to the server. Slow clients skip old frames.
-        public void Publish(byte[] jpeg)
+        // Ownership of the completed image transfers to the server. Slow clients skip old frames.
+        public void Publish(byte[] jpeg) => Publish(jpeg, false, false);
+
+        internal void Publish(byte[] data, bool png, bool requiresHD)
         {
-            if (jpeg == null || jpeg.Length == 0) return;
+            if (data == null || data.Length == 0) return;
             lock (gate)
             {
                 if (stopped) return;
-                frame = jpeg;
+                frame = data;
+                framePng = png;
+                frameRequiresHD = png || requiresHD;
                 frameId = (++sequence).ToString(CultureInfo.InvariantCulture);
                 Monitor.PulseAll(gate);
             }
@@ -318,7 +416,7 @@ namespace GameViewCast
             if (parts.Length != 3 || (parts[0] != "GET" && parts[0] != "POST") || parts[2] != "HTTP/1.1")
                 return Send(output, "400 Bad Request", false);
 
-            bool keep = true, validHost = false, android = false;
+            bool keep = true, validHost = false, android = false, hd = false;
             for (int i = 1; i < lines.Length; ++i)
             {
                 int colon = lines[i].IndexOf(':');
@@ -332,6 +430,11 @@ namespace GameViewCast
                     if (android || value != "android") return Send(output, "400 Bad Request", false);
                     android = true;
                 }
+                if (name == "x-cast-hd")
+                {
+                    if (hd || value != "1") return Send(output, "400 Bad Request", false);
+                    hd = true;
+                }
                 if (name == "connection" && value.Equals("close", StringComparison.OrdinalIgnoreCase))
                     keep = false;
                 if (name == "host")
@@ -344,21 +447,36 @@ namespace GameViewCast
             if (!validHost) return Send(output, "400 Bad Request", false);
 
             string path = parts[1];
+            if (parts[0] == "GET")
+            {
+                if (android && path == "/cast/challenge")
+                    return Send(output, "200 OK", keep, null, "X-Cast-Challenge: " + challenge + "\r\n");
+                if (path == root) return Send(output, "200 OK", keep, page, "Content-Type: text/html; charset=utf-8\r\n");
+                if (path + "/" == root) return Send(output, "302 Found", keep, null, "Location: " + root + "\r\n");
+            }
+
+            // For Android a derived route may replace the temporary root. Authenticate
+            // under the same lock as frame delivery or input to respect revocation.
+            string route = root;
+            if (!path.StartsWith(root, StringComparison.Ordinal))
+            {
+                if (!android || path.Length < 66 || path[0] != '/' || path[65] != '/')
+                    return Send(output, "404 Not Found", false);
+                route = path.Substring(0, 66);
+            }
+            string action = path.Substring(route.Length);
             if (parts[0] == "POST")
             {
-                if (!path.StartsWith(root, StringComparison.Ordinal)) return Send(output, "404 Not Found", false);
-                if (!android || !path.StartsWith(root + "input?", StringComparison.Ordinal))
+                if (!android || !action.StartsWith("input?", StringComparison.Ordinal))
                     return Send(output, "400 Bad Request", false);
-                string status = ParseTouch(path.Substring(root.Length + 6));
+                string status = ParseTouch(route, action.Substring(6));
                 return Send(output, status, keep, null, status == "204 No Content" ? InputHeader : "");
             }
-            if (path == root) return Send(output, "200 OK", keep, page, "Content-Type: text/html; charset=utf-8\r\n");
-            if (path + "/" == root) return Send(output, "302 Found", keep, null, "Location: " + root + "\r\n");
-            if (!path.StartsWith(root + "frame?", StringComparison.Ordinal))
+            if (!action.StartsWith("frame?", StringComparison.Ordinal))
                 return Send(output, "404 Not Found", false);
 
             string id = null, since = null, sw = null, sh = null;
-            foreach (string arg in path.Substring(root.Length + 6).Split('&'))
+            foreach (string arg in action.Substring(6).Split('&'))
             {
                 if (arg.StartsWith("id=", StringComparison.Ordinal)) id = arg.Substring(3);
                 if (arg.StartsWith("since=", StringComparison.Ordinal)) since = arg.Substring(6);
@@ -371,23 +489,43 @@ namespace GameViewCast
             int.TryParse(sw, NumberStyles.None, CultureInfo.InvariantCulture, out int width);
             int.TryParse(sh, NumberStyles.None, CultureInfo.InvariantCulture, out int height);
 
-            byte[] jpeg;
-            string current, headers;
-            lock (gate)
-            {
-                if (stopped) return false;
-                RegisterViewer(id, width, height);
-                if (frame == null || frameId == since) Monitor.Wait(gate, 1000);
-                if (stopped) return false;
-                jpeg = frame;
-                current = frameId;
-                headers = inputEnabled ? InputHeader : "";
-            }
-            if (jpeg == null || current == since) return Send(output, "204 No Content", keep, null, headers);
-            return Send(output, "200 OK", keep, jpeg, headers + "Content-Type: image/jpeg\r\nX-Frame-Id: " + current + "\r\n");
+            string result = Poll(route, hd, id, since, width, height, out byte[] image, out string headers);
+            return !stopped && Send(output, result, keep, image, headers);
         }
 
-        string ParseTouch(string query)
+        string Poll(string route, bool hd, string id, string since, int width, int height,
+            out byte[] image, out string headers)
+        {
+            image = null;
+            headers = "";
+            bool paired = route != root;
+            lock (gate)
+            {
+                if (stopped) return "404 Not Found";
+                if (paired && route != pairedRoot)
+                {
+                    if (!Pending() || route != pendingRoot) return "404 Not Found";
+                    ReplacePairing(pendingKey, pendingRoot);
+                }
+                RegisterViewer(id, width, height, paired, hd);
+                if (frame == null || frameId == since || (!hd && frameRequiresHD)) Monitor.Wait(gate, 1000);
+                if (stopped || (paired && route != pairedRoot)) return "404 Not Found";
+                if (paired) headers += "X-Cast-Paired: 1\r\n";
+                if (inputEnabled) headers += InputHeader;
+                if (frame == null || (!hd && frameRequiresHD)) return "204 No Content";
+                if (frameId == since)
+                {
+                    if (hd) headers += "X-Cast-Unchanged: 1\r\n";
+                    return "204 No Content";
+                }
+                image = frame;
+                headers += "Content-Type: " + (framePng ? "image/png" : "image/jpeg") +
+                    "\r\nX-Frame-Id: " + frameId + "\r\n";
+                return "200 OK";
+            }
+        }
+
+        string ParseTouch(string route, string query)
         {
             const string bad = "400 Bad Request";
             string[] fields = query.Split('&');
@@ -408,7 +546,7 @@ namespace GameViewCast
                 !args.TryGetValue("y", out string y) || !int.TryParse(y, NumberStyles.None, culture, out int py) || py > 10000 ||
                 !args.TryGetValue("phase", out string phase) ||
                 (phase != "down" && phase != "move" && phase != "up" && phase != "cancel")) return bad;
-            return ReceiveTouch(id, n, new CastTouch { X = px, Y = py, Phase = phase });
+            return ReceiveTouch(route, id, n, new CastTouch { X = px, Y = py, Phase = phase });
         }
 
         static bool ValidId(string value)

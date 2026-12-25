@@ -1,20 +1,30 @@
 # Game View Cast
 
-本仓库是 Unity 6000.5.7f1 的开发工程。使用 Unity Hub 打开仓库根目录，选择 **Tools → Game View Cast**。源码位于 [Packages/com.sun.game-view-cast](Packages/com.sun.game-view-cast)，使用说明和连接排查见 [插件手册](Packages/com.sun.game-view-cast/README.md)。
+在 Android 或浏览器实时查看 Unity Game 视图，支持编辑模式和 Play 模式。检查 UI 时按手机屏幕像素布局，画面静止后切换到无损 PNG。安卓端可在 Play 模式下回传单指触控。
 
-Android 客户端位于 [AndroidViewer](AndroidViewer)。客户端与 UPM 包分别构建。手机安装 APK 后可扫码全屏观看。勾选「匹配手机分辨率」和「允许手机触控」，进入 Play 并聚焦 Game，手机点「开启触控」即可试玩。
+**[下载 Android 1.2.0 安装包](https://github.com/sunlichao123/GameViewCast/releases/download/v1.2.0/GameViewCast-1.2.0.apk)**　·　[打开版本发布页](https://github.com/sunlichao123/GameViewCast/releases/tag/v1.2.0)　·　[使用手册与排查](Packages/com.sun.game-view-cast/README.md)
 
-## 从 GitHub 安装 v1.1.0
+## 从 GitHub 安装 v1.2.0
 
-在目标工程打开 **Window → Package Manager**，点击 **+ → Install package from git URL**，粘贴下面这一整行并点击 **Install**。本机和其他电脑都用这个地址。
+在目标工程打开 **Window → Package Manager**，点击 **+ → Install package from git URL**，粘贴下面这一整行并点击 **Install**。已经安装旧版时也可用这个地址升级。
 
 ```text
-https://github.com/sunlichao123/GameViewCast.git?path=/Packages/com.sun.game-view-cast#v1.1.0
+https://github.com/sunlichao123/GameViewCast.git?path=/Packages/com.sun.game-view-cast#v1.2.0
 ```
 
-[GameViewCast](https://github.com/sunlichao123/GameViewCast) 是私有仓库。请在安装前确认电脑已安装 Git，且 Git 登录的账号有该仓库的读取权限。链接中的 `?path=/Packages/com.sun.game-view-cast` 指向插件目录，`#v1.1.0` 锁定已验证版本。下载安装后，Unity 的 **Tools** 菜单中会出现 **Game View Cast**。
+[GameViewCast](https://github.com/sunlichao123/GameViewCast) 是私有仓库。电脑需安装 Git 并登录有读取权限的账号。请保留 `?path=/Packages/com.sun.game-view-cast` 和 `#v1.2.0`。安装后打开 **Tools → Game View Cast**。
 
-开发联调时也可选择 **Install package from disk** 并打开本地仓库的 `Packages/com.sun.game-view-cast/package.json`。这种方式会直接读取工作区的改动。
+## 扫一次码，以后自动连接
+
+1. 手机和电脑接入同一可信局域网。在 Unity 点 **开始投屏 → 绑定手机**。
+2. 用新版 App 的 **扫码连接** 扫描绑定码。若只扫最初的临时观看码，下次仍需扫码。
+3. 以后在 Unity 开启投屏，打开 App 即可自动连接。本机同用户、同端口可跨工程复用。在 Unity 点 **解绑** 即可撤销。
+
+默认使用 **UI 高清**，并匹配手机分辨率。要试手感可选 **流畅试玩**。触控默认关闭，需在 Unity 勾选 **允许手机触控**，进入 Play 并聚焦 Game，再在手机上点 **开启触控**。
+
+## 开发工程
+
+使用 Unity Hub 打开仓库根目录，编辑器版本为 6000.5.7f1。插件源码在 [Packages/com.sun.game-view-cast](Packages/com.sun.game-view-cast)，客户端源码和打包方式在 [AndroidViewer](AndroidViewer)。开发联调时也可从 **Install package from disk** 选择插件目录中的 `package.json`。
 
 ## 版本维护
 

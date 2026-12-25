@@ -36,6 +36,7 @@ import android.widget.Toast;
 public final class MainActivity extends Activity implements CastClient.Listener {
     private static final int MATCH = -1, WRAP = -2, SCAN = 3;
     private static final int MINT = 0xff67e4c1, BG = 0xff101820, SUB = 0xffacbdc8, WHITE = 0xfff7fafc;
+    private static final String BINDING = "binding";
     private CastClient client;
     private FrameLayout player, tools;
     private GameSurface surface;
@@ -50,7 +51,10 @@ public final class MainActivity extends Activity implements CastClient.Listener 
             p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
             getWindow().setAttributes(p);
         }
-        home();
+        // Only start automatically on a fresh launch. Returning home must always stay disconnected.
+        String saved = binding();
+        if (saved != null && state == null) connect(saved);
+        else home();
     }
 
     private void immerse() {
@@ -146,6 +150,26 @@ public final class MainActivity extends Activity implements CastClient.Listener 
         parent.addView(v, lp);
     }
 
+    private String binding() {
+        String saved = CastClient.normalize(getPreferences(MODE_PRIVATE).getString(BINDING, null));
+        return CastClient.isBinding(saved) ? saved : null;
+    }
+
+    @Override public void onPaired(String endpoint) {
+        if (!CastClient.isBinding(endpoint) || endpoint.equals(binding())) return;
+        getPreferences(MODE_PRIVATE).edit().putString(BINDING, endpoint).apply();
+        toast("已绑定 " + CastClient.address(endpoint) + "，下次打开将自动连接");
+    }
+
+    private void forget() {
+        new AlertDialog.Builder(this).setTitle("忘记这台电脑？")
+                .setMessage("手机将删除绑定，不再自动连接。你也可以在 Unity 的 Game View Cast 面板解除授权。")
+                .setPositiveButton("忘记", (dialog, which) -> {
+                    getPreferences(MODE_PRIVATE).edit().remove(BINDING).apply();
+                    home();
+                }).setNegativeButton("取消", null).show();
+    }
+
     private void home() {
         if (client != null) {
             surface.cancel();
@@ -170,37 +194,66 @@ public final class MainActivity extends Activity implements CastClient.Listener 
         body.setPadding(side, dp(48), side, dp(42));
         ImageView logo = new ImageView(this);
         logo.setImageResource(R.drawable.cast_icon);
-        column(body, logo, 0, 84);
+        String saved = binding();
+        boolean paired = saved != null;
+        column(body, logo, 0, paired ? 68 : 84);
         column(body, label("Game View Cast", 29, WHITE, true), 18, WRAP);
         column(body, label("Unity 手机预览", 15, MINT, false), 4, WRAP);
-        TextView help = label("手机和电脑接入同一局域网\n在 Unity 的 Tools → Game View Cast\n点击「开始投屏」", 15, SUB, false);
-        help.setLineSpacing(dp(6), 1);
-        column(body, help, 40, WRAP);
-        column(body, button("扫码连接", true, v -> startActivityForResult(new Intent(this, ScanActivity.class), SCAN)), 34, 56);
-        column(body, button("粘贴投屏链接", false, v -> prompt()), 12, 52);
+        if (paired) {
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setPadding(dp(16), dp(18), dp(16), dp(14));
+            card.setBackground(shape(0xd11a2933, 20));
+            column(card, label("已绑定电脑  ·  启动时自动连接", 13, MINT, false), 0, WRAP);
+            column(card, label(CastClient.address(saved), 21, WHITE, true), 7, WRAP);
+            column(card, button("重新连接", true, v -> connect(saved)), 18, 52);
+            LinearLayout row = new LinearLayout(this);
+            row.addView(button("修改地址", false, v -> prompt(saved)), new LinearLayout.LayoutParams(0, dp(48), 1f));
+            row.addView(new View(this), new LinearLayout.LayoutParams(dp(10), 0));
+            row.addView(button("忘记电脑", false, v -> forget()), new LinearLayout.LayoutParams(0, dp(48), 1f));
+            column(card, row, 10, WRAP);
+            column(body, card, 26, WRAP);
+        } else {
+            TextView help = label("手机和电脑接入同一局域网\n在 Unity 的 Tools → Game View Cast\n点击「开始投屏」，再点「绑定手机」\n扫码一次，之后打开即可自动连接", 15, SUB, false);
+            help.setLineSpacing(dp(6), 1);
+            column(body, help, 34, WRAP);
+        }
+        column(body, button("扫码连接", !paired, v ->
+                startActivityForResult(new Intent(this, ScanActivity.class), SCAN)), paired ? 22 : 32, 54);
+        column(body, button("粘贴投屏链接", false, v -> prompt(null)), 12, 52);
         column(body, label("默认竖屏全屏  ·  仅连接可信局域网", 12, SUB, false), 24, WRAP);
         scroll.addView(body, new ScrollView.LayoutParams(MATCH, WRAP));
         setContentView(scroll);
     }
 
-    private void prompt() {
+    private void prompt(String saved) {
+        boolean editing = saved != null;
         EditText field = new EditText(this);
         field.setTextSize(15);
         field.setSingleLine(true);
         field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI |
             InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        field.setHint("http://192.168.…");
+        field.setHint(editing ? "192.168.1.2:8787" : "http://192.168.…");
+        if (editing) {
+            field.setText(CastClient.address(saved));
+            field.selectAll();
+        }
         field.setSaveEnabled(false);
         if (Build.VERSION.SDK_INT >= 26) field.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         FrameLayout wrap = new FrameLayout(this);
         wrap.setPadding(dp(22), dp(12), dp(22), 0);
         wrap.addView(field, new FrameLayout.LayoutParams(MATCH, WRAP));
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("粘贴投屏链接")
-            .setMessage("请在 Unity 面板点击「复制链接」，粘贴包含密钥的完整地址。")
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(editing ? "修改电脑地址" : "粘贴投屏链接")
+            .setMessage(editing ? "输入 Unity 面板显示的局域网 IP 和端口。验证成功后自动保存。"
+                    : "在 Unity 面板点击「复制链接」，粘贴完整地址。普通链接仅用于本次投屏。")
             .setView(wrap).setPositiveButton("连接", null).setNegativeButton("取消", null).create();
         dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-            String url = CastClient.normalize(field.getText().toString());
-            if (url == null) { field.setError("请输入完整的 Game View Cast 局域网链接"); return; }
+            String value = field.getText().toString();
+            String url = editing ? CastClient.withAddress(saved, value) : CastClient.normalize(value);
+            if (url == null) {
+                field.setError(editing ? "请输入局域网 IP 和端口，如 192.168.1.2:8787" : "请输入完整的 Game View Cast 局域网链接");
+                return;
+            }
             ((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(field.getWindowToken(), 0);
             dialog.dismiss();
             connect(url);
@@ -285,7 +338,7 @@ public final class MainActivity extends Activity implements CastClient.Listener 
     private void showTools() {
         player.removeCallbacks(hide);
         tools.setVisibility(View.VISIBLE);
-        if (surface.frame != null) player.postDelayed(hide, 3800);
+        if (surface.frame != null && status.getVisibility() == View.GONE) player.postDelayed(hide, 3800);
     }
 
     private void setOperating(boolean enable) {
@@ -333,7 +386,7 @@ public final class MainActivity extends Activity implements CastClient.Listener 
         if (!message.isEmpty()) {
             if (operating) setOperating(false);
             showTools();
-        }
+        } else if (!operating && tools.getVisibility() == View.VISIBLE) showTools();
     }
 
     private final class GameSurface extends View {

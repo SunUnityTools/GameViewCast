@@ -15,7 +15,11 @@ namespace GameViewCast
         const string SessionKey = "com.sun.game-view-cast.active";
         const string InputKey = SessionKey + ".touch";
         const string MatchKey = SessionKey + ".match";
-        static readonly int[] Sizes = { 854, 1280, 1920, 2560 };
+        const string BindingPrefix = "com.sun.game-view-cast.bound.v1.";
+        static readonly int[] Sizes = { 854, 1280, 1920, 2560, 3200, 4096 };
+        static readonly List<string> Presets = new List<string> { "UI 高清", "流畅试玩", "自定义" };
+        [SerializeField] int preset;
+        [SerializeField] bool matchScreen = true;
         static readonly int[] Rates = { 5, 10, 15, 24, 30, 60 };
         [SerializeField] string address;
         [SerializeField] int port = 8787, maxSide = 1280, fps = 24, quality = 80;
@@ -26,7 +30,12 @@ namespace GameViewCast
         [NonSerialized] TouchRouter router;
         [NonSerialized] bool allowTouch;
         [NonSerialized] string touchError;
-        [NonSerialized] bool matchScreen;
+        [NonSerialized] string boundKey;
+        [NonSerialized] double pairingEnd;
+        [NonSerialized] Texture2D bindingQr;
+        Label bindingNote, modeNote;
+        Button bind, forget;
+        VisualElement custom;
         [NonSerialized] PhoneResolution phone;
         [NonSerialized] string sizeError;
         [NonSerialized] Texture2D qr;
@@ -47,7 +56,7 @@ namespace GameViewCast
             if (!existing && !window.docked)
             {
                 var rect = window.position;
-                rect.size = new Vector2(398, 736);
+                rect.size = new Vector2(404, 794);
                 window.position = rect;
             }
             window.Show();
@@ -67,7 +76,7 @@ namespace GameViewCast
             if (server == null && token.Length > 0)
             {
                 allowTouch = SessionState.GetBool(InputKey, false) && TouchRouter.Create != null;
-                matchScreen = SessionState.GetBool(MatchKey, false);
+                matchScreen = SessionState.GetBool(MatchKey, matchScreen);
                 StartCast(token);
             }
         }
@@ -92,6 +101,7 @@ namespace GameViewCast
         {
             router?.Dispose();
             router = null;
+            if (server != null) SyncPairing();
             server?.Dispose();
             server = null;
             pump?.Dispose();
@@ -101,6 +111,8 @@ namespace GameViewCast
             phone = null;
             if (qr) DestroyImmediate(qr);
             qr = null;
+            if (bindingQr) DestroyImmediate(bindingQr);
+            bindingQr = null;
             url = null;
         }
 
@@ -109,7 +121,6 @@ namespace GameViewCast
             SessionState.EraseString(SessionKey);
             SessionState.EraseBool(InputKey);
             SessionState.EraseBool(MatchKey);
-            matchScreen = false;
             allowTouch = false;
             touchError = null;
             Release();
@@ -136,6 +147,8 @@ namespace GameViewCast
                 url = $"http://{address}:{port}/{token}/";
                 qr = CreateQr(url);
                 server = new CastServer(address, port, token, page.text);
+                boundKey = EditorPrefs.GetString(BindingPrefix + port, "");
+                server.ConfigurePairing(boundKey);
                 pump = new FramePump(server);
                 router = new TouchRouter(server);
                 phone = new PhoneResolution();
@@ -157,6 +170,7 @@ namespace GameViewCast
             try
             {
                 if (server.Error != null) throw new InvalidOperationException(server.Error);
+                SyncPairing();
                 try { phone.Update(server, matchScreen); }
                 catch (Exception ex)
                 {
@@ -165,7 +179,9 @@ namespace GameViewCast
                     sizeError = "已关闭分辨率匹配。 " + ex.GetBaseException().Message;
                     phone.Restore();
                 }
-                pump.Tick(maxSide, fps, quality, flip);
+                if (preset == 0) pump.Tick(4096, 10, 95, flip, true);
+                else if (preset == 1) pump.Tick(1280, 24, 80, flip);
+                else pump.Tick(maxSide, fps, quality, flip);
                 try { router.Tick(allowTouch && pump.Notice == null, flip); }
                 catch (Exception ex)
                 {
@@ -180,6 +196,53 @@ namespace GameViewCast
                 error = "投屏已停止。 " + ex.GetBaseException().Message;
                 Stop();
             }
+        }
+
+        // A binding belongs to this computer's Unity user and port. The normal
+        // HTTP link always expires on Stop, even if a phone is bound.
+        void TogglePairing()
+        {
+            if (server == null) return;
+            if (server.PairingPending) server.CancelPairing();
+            else
+            {
+                string key = NewToken();
+                if (bindingQr) DestroyImmediate(bindingQr);
+                bindingQr = CreateQr($"gvc://{address}:{port}/{key}/");
+                server.BeginPairing(key);
+                pairingEnd = EditorApplication.timeSinceStartup + 90;
+            }
+            SyncPairing();
+            Refresh();
+        }
+
+        void SyncPairing()
+        {
+            string current = server.PairedKey ?? "";
+            if (current != boundKey)
+            {
+                boundKey = current;
+                if (current.Length != 0)
+                {
+                    EditorPrefs.SetString(BindingPrefix + port, current);
+                    ShowNotification(new GUIContent("手机已绑定，下次打开 App 自动重连"), 2);
+                }
+            }
+            if (bindingQr && !server.PairingPending)
+            {
+                DestroyImmediate(bindingQr);
+                bindingQr = null;
+            }
+        }
+
+        void ForgetPhone()
+        {
+            server?.CancelPairing();
+            server?.ConfigurePairing(null);
+            EditorPrefs.DeleteKey(BindingPrefix + port);
+            boundKey = "";
+            if (server != null) SyncPairing();
+            Refresh();
         }
 
         static Texture2D CreateQr(string value)
@@ -268,7 +331,7 @@ namespace GameViewCast
             state = Add(badge, new Label(), "status");
             idle = Add(body, new VisualElement(), "panel");
             Add(idle, new Label("手机实时预览"), "section");
-            Add(idle, new Label("手机与电脑接入同一局域网后，扫码即可观看。"), "hint");
+            Add(idle, new Label("手机与电脑接入同一局域网。开始投屏后可临时扫码，也可绑定手机自动重连。"), "hint");
             network = Add(idle, new VisualElement(), "group");
             var ipRow = Row(network, "本机地址");
             adapters = Add(ipRow, new DropdownField(), "grow");
@@ -287,12 +350,34 @@ namespace GameViewCast
             Add(link, new Button(() => { EditorGUIUtility.systemCopyBuffer = url; ShowNotification(new GUIContent("已复制完整链接"), 1); })
                 { text = "复制链接" }, "small");
 
+            var device = Add(body, new VisualElement(), "panel");
+            var bindingRow = Add(device, new VisualElement(), "line");
+            Add(bindingRow, new Label("安卓设备"), "grow");
+            bind = Add(bindingRow, new Button(TogglePairing), "small");
+            forget = Add(bindingRow, new Button(ForgetPhone) { text = "解绑" }, "small");
+            forget.style.marginLeft = 8;
+            bindingNote = Add(device, new Label(), "hint");
+            bindingNote.style.marginTop = 4;
             var config = Add(body, new VisualElement(), "panel");
             Add(config, new Label("画面设置"), "section");
-            Choice(config, "长边上限", Sizes, maxSide, " px", v => maxSide = v);
-            Choice(config, "帧率上限", Rates, fps, " fps", v => fps = v);
-            var q = Row(config, "JPEG 画质");
-            var slider = Add(q, new SliderInt(35, 95) { value = quality }, "grow");
+            var modes = Add(Row(config, "画面模式"), new DropdownField(Presets, preset), "grow");
+            modes.RegisterValueChangedCallback(evt =>
+            {
+                preset = Presets.IndexOf(evt.newValue);
+                if (preset == 0)
+                {
+                    matchScreen = true;
+                    sizeError = null;
+                    if (server != null) SessionState.SetBool(MatchKey, true);
+                }
+                Refresh();
+            });
+            modeNote = Add(config, new Label(), "hint");
+            custom = Add(config, new VisualElement());
+            Choice(custom, "长边上限", Sizes, maxSide, " px", v => maxSide = v);
+            Choice(custom, "帧率上限", Rates, fps, " fps", v => fps = v);
+            var q = Row(custom, "JPEG 画质");
+            var slider = Add(q, new SliderInt(35, 100) { value = quality }, "grow");
             qualityValue = Add(q, new Label(quality.ToString()), "value");
             slider.RegisterValueChangedCallback(evt => { quality = evt.newValue; qualityValue.text = quality.ToString(); });
             var misc = Add(config, new VisualElement(), "line");
@@ -337,9 +422,23 @@ namespace GameViewCast
             action.EnableInClassList("stop", on);
             badge.EnableInClassList("active", on);
             state.text = on ? (EditorApplication.isPlaying ? "Play 模式" : "编辑模式") : "未开启";
-            code.image = qr;
+            bool pending = on && bindingQr && server.PairingPending;
+            bool paired = on ? !string.IsNullOrEmpty(boundKey) : EditorPrefs.HasKey(BindingPrefix + port);
+            code.image = pending ? bindingQr : qr;
+            bind.style.display = on ? DisplayStyle.Flex : DisplayStyle.None;
+            bind.text = pending ? "取消绑定码" : paired ? "更换手机" : "绑定手机";
+            forget.style.display = paired ? DisplayStyle.Flex : DisplayStyle.None;
+            bindingNote.text = pending ? "请用新版 App 扫上方绑定码。扫码成功后替换原绑定，勿分享此码。" :
+                paired ? "已绑定  ·  本机同端口跨工程可用，开启投屏后打开 App 自动重连。" :
+                "绑定后本机同端口的工程可共用一台手机。仅在开启投屏时连接。";
+            custom.style.display = preset == 2 ? DisplayStyle.Flex : DisplayStyle.None;
+            modeNote.style.display = preset == 2 ? DisplayStyle.None : DisplayStyle.Flex;
+            modeNote.text = preset == 1 ? "1280 px  ·  24 fps  ·  JPEG 80" :
+                on && server.ViewerCount > 0 && !server.SupportsHD ? "旧客户端已连接，暂用 2560 px 上限和 JPEG 95。" :
+                "原尺寸优先，最高 4096 px  ·  10 fps\n动态 JPEG 95  ·  静止后自动切换无损 PNG";
             int count = server?.ViewerCount ?? 0;
-            info.text = count == 0 ? "手机扫码观看" : $"{count} 个客户端已连接";
+            info.text = pending ? $"请用 App 扫码绑定  ·  {Math.Max(0, (int)Math.Ceiling(pairingEnd - EditorApplication.timeSinceStartup))} 秒" :
+                count == 0 ? (paired ? "打开已绑定的 App 即可连接" : "临时观看码  ·  长期使用请点「绑定手机」") : $"{count} 个客户端已连接";
             stats.text = count == 0 ? "等待连接" : pump?.Stats ?? "正在获取画面…";
             endpoint.text = $"{address}:{port}";
             endpoint.tooltip = "地址包含临时密钥，请使用右侧按钮复制完整链接。";

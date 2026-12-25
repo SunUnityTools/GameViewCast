@@ -278,7 +278,7 @@ public final class ScanActivity extends Activity implements TextureView.SurfaceT
             paint.setTextAlign(Paint.Align.CENTER);
             paint.setTextSize(dp(16));
             paint.setShadowLayer(dp(3), 0, dp(1), 0x99000000);
-            c.drawText("将 Unity 投屏二维码放入框内", w / 2, y - dp(32), paint);
+            c.drawText("扫描 Unity 绑定码或临时投屏码", w / 2, y - dp(32), paint);
             paint.clearShadowLayer();
         }
     }

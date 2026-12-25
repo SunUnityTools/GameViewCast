@@ -154,7 +154,7 @@
     }
   }
 
-  // Keep the previous frame visible until the new JPEG has decoded.
+  // Keep the previous frame visible until the new frame has decoded.
   async function present(blob) {
     const next = screens[1 - active];
     const url = URL.createObjectURL(blob);
@@ -192,10 +192,11 @@
       let expired = false;
       try {
         const response = await fetch('frame?id=' + id + '&since=' + encodeURIComponent(since), {
-          signal: request.signal, cache: 'no-store', credentials: 'omit', redirect: 'error'
+          headers: { 'X-Cast-HD': '1' }, signal: request.signal, cache: 'no-store', credentials: 'omit', redirect: 'error'
         });
         if (response.status === 204) {
-          if (waiting.hidden) status('等待新画面', true);
+          if (waiting.hidden && response.headers.get('X-Cast-Unchanged') === '1') status('实时预览');
+          else if (waiting.hidden) status('等待新画面', true);
           else status('已连接', false, '等待 Game 视图', '请在 Unity 中打开 Game 窗口并保持可见。');
         } else {
           expired = response.status === 404;
