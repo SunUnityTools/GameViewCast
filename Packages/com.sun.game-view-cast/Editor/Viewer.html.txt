@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#000000">
+<title>Game View Cast · 实时预览</title>
+<link rel="icon" href="data:,">
+<style>
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { background: #000; margin: 0; overflow: hidden; color: #fff; }
+  body {
+    font: 14px/1.5 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    -webkit-text-size-adjust: 100%; -webkit-user-select: none; user-select: none;
+    touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+    --accent: #77ecd0;
+    --left: max(18px, env(safe-area-inset-left));
+    --right: max(18px, env(safe-area-inset-right));
+  }
+  main { position: fixed; inset: 0; background: #000; }
+  img {
+    position: absolute; width: 100%; height: 100%; object-fit: contain; pointer-events: none;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+  svg { display: block; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  #waiting {
+    height: 100%; display: flex; flex-direction: column; justify-content: center; align-items: center;
+    padding: 28px; text-align: center; background: radial-gradient(ellipse at center, #111c1e, #080b0e 68%);
+  }
+  #waiting svg { color: var(--accent); width: 60px; height: 60px; }
+  h1 { font-size: 21px; font-weight: 600; margin: 16px 0 6px; }
+  p { margin: 0; color: #a0adb4; }
+  header, footer {
+    position: absolute; width: 100%; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 var(--right) 0 var(--left); pointer-events: none;
+  }
+  header { top: 0; padding-top: max(16px, env(safe-area-inset-top)); }
+  footer { bottom: 0; padding-bottom: max(16px, env(safe-area-inset-bottom)); min-height: 60px; }
+  .brand, #status, #size, button {
+    display: flex; align-items: center; background: rgba(12,16,21,.78);
+    border: 1px solid rgba(255,255,255,.14); border-radius: 24px; transition: opacity .2s;
+  }
+  .brand { font-weight: 600; gap: 9px; padding: 7px 14px 7px 11px; }
+  .brand svg { color: var(--accent); width: 21px; height: 21px; }
+  #status { font-size: 13px; padding: 7px 13px; gap: 9px; }
+  #status::before {
+    content: ""; background: var(--accent); box-shadow: 0 0 9px var(--accent);
+    width: 7px; height: 7px; border-radius: 50%;
+  }
+  #size { font-variant-numeric: tabular-nums; padding: 7px 13px; font-size: 13px; }
+  #size:empty { visibility: hidden; }
+  button { pointer-events: auto; width: 46px; height: 46px; justify-content: center; color: inherit; cursor: pointer; }
+  button:active { background: #344049; }
+  button svg { width: 22px; height: 22px; }
+  .quiet { cursor: none; }
+  .quiet .brand, .quiet #size, .quiet button, .quiet #status:not(.alert) { opacity: 0; pointer-events: none; }
+  .issue { --accent: #ffc47b; }
+  @media (max-width: 340px) { .brand span { display: none; } .brand { padding: 8px; } }
+  @media (max-height: 320px) { #waiting svg { display: none; } h1 { margin-top: 0; } }
+</style>
+</head>
+<body>
+<main id="stage">
+  <img hidden alt="Unity Game 视图">
+  <img hidden alt="Unity Game 视图">
+  <section id="waiting">
+    <svg viewBox="0 0 56 56" aria-hidden="true">
+      <path d="M5 24V13a4 4 0 0 1 4-4h38a4 4 0 0 1 4 4v30a4 4 0 0 1-4 4H34"/>
+      <path d="M5 29a18 18 0 0 1 18 18M5 37a10 10 0 0 1 10 10"/>
+      <circle cx="6" cy="46" r="2" fill="currentColor"/>
+    </svg>
+    <h1>正在连接 Unity</h1>
+    <p>正在获取 Game 视图…</p>
+  </section>
+  <header>
+    <div class="brand">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M2 10V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-5M2 12a8 8 0 0 1 8 8M2 16a4 4 0 0 1 4 4M2 20h.1"/>
+      </svg>
+      <span>Game View Cast</span>
+    </div>
+    <div id="status" role="status">连接中</div>
+  </header>
+  <footer>
+    <div id="size"></div>
+    <button id="full" type="button" hidden aria-label="进入全屏" title="进入全屏">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6"/></svg>
+    </button>
+  </footer>
+</main>
+<script>
+  'use strict';
+  const stage = document.querySelector('#stage');
+  const waiting = document.querySelector('#waiting');
+  const badge = document.querySelector('#status');
+  const size = document.querySelector('#size');
+  const full = document.querySelector('#full');
+  const screens = document.querySelectorAll('img');
+  const id = Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, '0')).join('');
+  let since = '0', active = 0, hideTimer, request;
+
+  function controls(show) {
+    clearTimeout(hideTimer);
+    stage.classList.toggle('quiet', !show);
+    if (show && waiting.hidden) hideTimer = setTimeout(() => controls(false), 2600);
+  }
+  stage.addEventListener('click', () => controls(!waiting.hidden || stage.classList.contains('quiet')));
+  stage.addEventListener('pointermove', e => { if (e.pointerType === 'mouse' && !e.buttons) controls(true); });
+  document.addEventListener('keydown', () => controls(true));
+  if (document.fullscreenEnabled || document.webkitFullscreenEnabled) {
+    const isFull = () => !!(document.fullscreenElement || document.webkitFullscreenElement);
+    function updateFull() {
+      controls(true);
+      full.title = isFull() ? '退出全屏' : '进入全屏';
+      full.setAttribute('aria-label', full.title);
+      full.querySelector('path').setAttribute('d', isFull()
+        ? 'M9 3v6H3m18 0h-6V3m0 18v-6h6M3 15h6v6'
+        : 'M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6');
+    }
+    document.addEventListener('fullscreenchange', updateFull);
+    document.addEventListener('webkitfullscreenchange', updateFull);
+    full.hidden = false;
+    full.addEventListener('click', async e => {
+      e.stopPropagation();
+      try {
+        if (isFull()) await (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+        else await (stage.requestFullscreen || stage.webkitRequestFullscreen).call(stage);
+      } catch (_) { full.hidden = true; }
+    });
+  }
+
+  function status(label, issue = false, title = '', hint = '') {
+    if (badge.textContent === label) return;
+    badge.textContent = label;
+    badge.classList.toggle('alert', issue);
+    stage.classList.toggle('issue', issue);
+    if (!waiting.hidden) {
+      waiting.querySelector('h1').textContent = title;
+      waiting.querySelector('p').textContent = hint;
+    }
+  }
+
+  // Keep the previous frame visible until the new JPEG has decoded.
+  async function present(blob) {
+    const next = screens[1 - active];
+    const url = URL.createObjectURL(blob);
+    try {
+      next.src = url;
+      await next.decode();
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+    screens[active].hidden = true;
+    next.hidden = false;
+    active = 1 - active;
+    const resolution = next.naturalWidth + ' × ' + next.naturalHeight;
+    if (size.textContent !== resolution) size.textContent = resolution;
+    if (!waiting.hidden || badge.classList.contains('alert')) {
+      waiting.hidden = true;
+      controls(true);
+    }
+    status('实时预览');
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && request) request.abort();
+    if (!document.hidden) controls(true);
+  });
+  async function receive() {
+    let delay = 350;
+    while (true) {
+      if (document.hidden) {
+        await new Promise(done => document.addEventListener('visibilitychange', done, {once:true}));
+        continue;
+      }
+      request = new AbortController();
+      const timeout = setTimeout(() => request.abort(), 6000);
+      let expired = false;
+      try {
+        const response = await fetch('frame?id=' + id + '&since=' + encodeURIComponent(since), {
+          signal: request.signal, cache: 'no-store', credentials: 'omit', redirect: 'error'
+        });
+        if (response.status === 204) {
+          if (waiting.hidden) status('等待新画面', true);
+          else status('已连接', false, '等待 Game 视图', '请在 Unity 中打开 Game 窗口并保持可见。');
+        } else {
+          expired = response.status === 404;
+          const frameId = response.headers.get('X-Frame-Id');
+          if (response.status !== 200 || !frameId) throw new Error('Frame unavailable');
+          await present(await response.blob());
+          since = frameId;
+        }
+        delay = 350;
+      } catch (_) {
+        if (document.hidden) continue;
+        if (expired) status('请重新扫码', true, '投屏链接已失效', '请重新扫描 Unity 中的投屏二维码。');
+        else status('正在重连', true, '连接已中断', '请确认投屏已开启，手机和电脑在同一局域网。');
+        await new Promise(done => setTimeout(done, expired ? 5000 : delay));
+        delay = Math.min(4000, delay * 2);
+      } finally {
+        clearTimeout(timeout);
+        request = null;
+      }
+    }
+  }
+  receive();
+</script>
+</body>
+</html>

@@ -1,0 +1,6 @@
+{
+  "name": "Sun.GameViewCast.Editor",
+  "rootNamespace": "GameViewCast",
+  "includePlatforms": ["Editor"],
+  "autoReferenced": false
+}

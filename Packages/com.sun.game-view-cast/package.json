@@ -1,0 +1,12 @@
+{
+  "name": "com.sun.game-view-cast",
+  "displayName": "Game View Cast",
+  "version": "1.0.0",
+  "unity": "6000.0",
+  "description": "Mirror the Unity Game view in a local browser in Edit and Play modes. Read-only, editor-only, with offline QR pairing.",
+  "keywords": ["editor", "gameview", "preview", "mobile", "streaming"],
+  "dependencies": {
+    "com.unity.modules.imageconversion": "1.0.0",
+    "com.unity.modules.uielements": "1.0.0"
+  }
+}
