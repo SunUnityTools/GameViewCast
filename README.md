@@ -2,17 +2,17 @@
 
 在 Android 或浏览器实时查看 Unity Game 视图，支持编辑模式和 Play 模式。检查 UI 时按手机屏幕像素布局，画面静止后切换到无损 PNG。安卓端可在 Play 模式下回传单指触控。
 
-**[下载 Android 1.2.0 安装包](https://github.com/sunlichao123/GameViewCast/releases/download/v1.2.0/GameViewCast-1.2.0.apk)**　·　[打开版本发布页](https://github.com/sunlichao123/GameViewCast/releases/tag/v1.2.0)　·　[使用手册与排查](Packages/com.sun.game-view-cast/README.md)
+**[下载 Android 1.2.0 安装包](https://github.com/SunUnityTools/GameViewCast/releases/download/v1.2.0/GameViewCast-1.2.0.apk)**　·　[打开版本发布页](https://github.com/SunUnityTools/GameViewCast/releases/tag/v1.2.0)　·　[使用手册与排查](Packages/com.sun.game-view-cast/README.md)
 
 ## 从 GitHub 安装 v1.2.0
 
 在目标工程打开 **Window → Package Manager**，点击 **+ → Install package from git URL**，粘贴下面这一整行并点击 **Install**。已经安装旧版时也可用这个地址升级。
 
 ```text
-https://github.com/sunlichao123/GameViewCast.git?path=/Packages/com.sun.game-view-cast#v1.2.0
+https://github.com/SunUnityTools/GameViewCast.git?path=/Packages/com.sun.game-view-cast#v1.2.0
 ```
 
-[GameViewCast](https://github.com/sunlichao123/GameViewCast) 是私有仓库。电脑需安装 Git 并登录有读取权限的账号。请保留 `?path=/Packages/com.sun.game-view-cast` 和 `#v1.2.0`。安装后打开 **Tools → Game View Cast**。
+[GameViewCast](https://github.com/SunUnityTools/GameViewCast) 是私有仓库。电脑需安装 Git 并登录有读取权限的账号。请保留 `?path=/Packages/com.sun.game-view-cast` 和 `#v1.2.0`。安装后打开 **Tools → Game View Cast**。
 
 ## 扫一次码，以后自动连接
 

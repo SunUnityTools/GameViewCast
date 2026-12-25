@@ -7,14 +7,14 @@
 在目标工程打开 **Window → Package Manager**，点击 **+ → Install package from git URL**，粘贴下面这一整行并点击 **Install**。已经安装旧版时也可用这个地址升级。
 
 ```text
-https://github.com/sunlichao123/GameViewCast.git?path=/Packages/com.sun.game-view-cast#v1.2.0
+https://github.com/SunUnityTools/GameViewCast.git?path=/Packages/com.sun.game-view-cast#v1.2.0
 ```
 
-[GameViewCast](https://github.com/sunlichao123/GameViewCast) 是私有仓库。电脑需安装 Git 并登录有读取权限的账号。请保留 `?path=/Packages/com.sun.game-view-cast` 和 `#v1.2.0`。安装后打开 **Tools → Game View Cast**。
+[GameViewCast](https://github.com/SunUnityTools/GameViewCast) 是私有仓库。电脑需安装 Git 并登录有读取权限的账号。请保留 `?path=/Packages/com.sun.game-view-cast` 和 `#v1.2.0`。安装后打开 **Tools → Game View Cast**。
 
 ## 安卓高清预览和绑定
 
-1. 下载并安装 [GameViewCast-1.2.0.apk](https://github.com/sunlichao123/GameViewCast/releases/download/v1.2.0/GameViewCast-1.2.0.apk)，支持 Android 7.0 及以上。从本仓库取得的 1.1.0 可直接覆盖安装。电脑和手机连接同一可信局域网。
+1. 下载并安装 [GameViewCast-1.2.0.apk](https://github.com/SunUnityTools/GameViewCast/releases/download/v1.2.0/GameViewCast-1.2.0.apk)，支持 Android 7.0 及以上。从本仓库取得的 1.1.0 可直接覆盖安装。电脑和手机连接同一可信局域网。
 2. 在 Unity 打开 **Tools → Game View Cast**，选择手机能访问的电脑 IP，点击 **开始投屏**。默认开启 **UI 高清** 和 **匹配手机分辨率**。
 3. 在 Unity 点 **绑定手机**，再用 App 的 **扫码连接** 扫描新出现的绑定码。绑定码有效期 90 秒。待 App 显示已绑定，下次在 Unity 开始投屏，打开 App 即可自动连接。若只想临时观看，直接扫最初的二维码或粘贴 **复制链接** 得到的完整地址。
 4. 轻触手机画面显示工具栏，选择 **显示完整** 检查 UI 边缘。**铺满** 会居中裁切。默认竖屏，可手动切换横屏。
