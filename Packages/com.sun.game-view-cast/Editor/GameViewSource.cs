@@ -30,7 +30,30 @@ namespace GameViewCast
 
         internal static void Show()
         {
-            if (Game != null) EditorWindow.GetWindow(Game).ShowTab();
+            if (Game == null) return;
+            var window = EditorWindow.GetWindow(Game);
+            window.ShowTab();
+            window.Focus();
+        }
+
+        internal static EditorWindow Current()
+        {
+            var view = Main?.Invoke(null, null) as EditorWindow;
+            return view && Game != null && Game.IsInstanceOfType(view) ? view : null;
+        }
+
+        internal static bool GetGeometry(out Vector2 size, out byte display)
+        {
+            size = Vector2.zero;
+            display = 0;
+            var view = Main?.Invoke(null, null) as EditorWindow;
+            if (!view || Game == null || !Game.IsInstanceOfType(view)) return false;
+            var source = Target?.GetValue(view) as RenderTexture;
+            if (!source) source = Texture?.GetValue(view) as RenderTexture;
+            if (!source || !source.IsCreated()) return false;
+            size = new Vector2(source.width, source.height);
+            display = (byte)(int)(Display?.GetValue(view) ?? 0);
+            return size.x > 1 && size.y > 1;
         }
 
         internal static RenderTexture GetFrame(out string notice)
@@ -53,8 +76,9 @@ namespace GameViewCast
             if (!hidden) view.Repaint();
             // An assembly reload destroys the render target of inactive tabs.
             // Let Unity allocate a replacement with the view's original dimensions.
-            if (hidden && (!source || !source.IsCreated()) && Prepare != null &&
-                Size?.GetValue(view) is Vector2 size && size.x > 1 && size.y > 1)
+            if (hidden && Prepare != null && Size?.GetValue(view) is Vector2 size && size.x > 1 && size.y > 1 &&
+                (!source || !source.IsCreated() || source.width != Mathf.RoundToInt(size.x) ||
+                    source.height != Mathf.RoundToInt(size.y)))
             {
                 var previous = RenderTexture.active;
                 try { source = Prepare.Invoke(view, new object[] { new Vector2(-1, -1), false }) as RenderTexture; }

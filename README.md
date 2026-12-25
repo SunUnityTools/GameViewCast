@@ -2,6 +2,8 @@
 
 本仓库是 Unity 6000.5.7f1 的开发工程。使用 Unity Hub 打开仓库根目录，选择 **Tools → Game View Cast**。源码位于 [Packages/com.sun.game-view-cast](Packages/com.sun.game-view-cast)，使用说明和连接排查见 [插件手册](Packages/com.sun.game-view-cast/README.md)。
 
+Android 客户端位于 [AndroidViewer](AndroidViewer)。客户端与 UPM 包分别构建。手机安装 APK 后可扫码全屏观看。勾选「匹配手机分辨率」和「允许手机触控」，进入 Play 并聚焦 Game，手机点「开启触控」即可试玩。
+
 ## 其他工程如何安装
 
 在目标工程打开 **Window → Package Manager**，点击左上角的 **+ → Install package from git URL**。请确认系统已安装 Git，且 Unity 能从 PATH 找到 Git。
@@ -9,7 +11,7 @@
 本机工程可直接使用下方地址。仓库移动后需同步修改地址。
 
 ```text
-git+file:///G:/UnityPakcage/GameViewCast?path=/Packages/com.sun.game-view-cast#v1.0.0
+git+file:///G:/UnityPakcage/GameViewCast?path=/Packages/com.sun.game-view-cast#v1.1.0
 ```
 
 也可以选择 **Install package from disk**，选中本仓库中的 `Packages/com.sun.game-view-cast/package.json`。磁盘方式直接引用工作区，适合联调未提交的改动。
@@ -21,13 +23,13 @@ git+file:///G:/UnityPakcage/GameViewCast?path=/Packages/com.sun.game-view-cast#v
 ```powershell
 git remote add origin "https://<Git主机>/<用户或组织>/GameViewCast.git"
 git push -u origin main
-git push origin v1.0.0
+git push origin v1.1.0
 ```
 
 在 Package Manager 中使用完整地址，保留子目录和版本部分。
 
 ```text
-https://<Git主机>/<用户或组织>/GameViewCast.git?path=/Packages/com.sun.game-view-cast#v1.0.0
+https://<Git主机>/<用户或组织>/GameViewCast.git?path=/Packages/com.sun.game-view-cast#v1.1.0
 ```
 
 UPM 使用 `?path=/Packages/com.sun.game-view-cast` 选择插件，`#` 后填写标签、分支或提交。其他项目只会导入该包，无须复制开发工程的 Assets 和 ProjectSettings。私有仓库需要为使用方配置 Git 读取权限。

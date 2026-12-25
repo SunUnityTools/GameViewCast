@@ -111,8 +111,17 @@
   document.addEventListener('keydown', () => controls(true));
   if (document.fullscreenEnabled || document.webkitFullscreenEnabled) {
     const isFull = () => !!(document.fullscreenElement || document.webkitFullscreenElement);
+    let entering = '', lockRequested = false;
     function updateFull() {
       controls(true);
+      if (isFull() && entering && !lockRequested && screen.orientation && screen.orientation.lock) {
+        lockRequested = true;
+        try { Promise.resolve(screen.orientation.lock(entering)).catch(() => {}); }
+        catch (_) { /* A browser can deny orientation locks and still support fullscreen. */ }
+      } else if (!isFull() && lockRequested) {
+        lockRequested = false;
+        try { screen.orientation.unlock(); } catch (_) {}
+      }
       full.title = isFull() ? '退出全屏' : '进入全屏';
       full.setAttribute('aria-label', full.title);
       full.querySelector('path').setAttribute('d', isFull()
@@ -126,8 +135,11 @@
       e.stopPropagation();
       try {
         if (isFull()) await (document.exitFullscreen || document.webkitExitFullscreen).call(document);
-        else await (stage.requestFullscreen || stage.webkitRequestFullscreen).call(stage);
-      } catch (_) { full.hidden = true; }
+        else {
+          entering = window.innerHeight >= window.innerWidth ? 'portrait' : 'landscape';
+          await (stage.requestFullscreen || stage.webkitRequestFullscreen).call(stage);
+        }
+      } catch (_) { controls(true); }
     });
   }
 

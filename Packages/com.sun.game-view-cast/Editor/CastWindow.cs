@@ -13,6 +13,8 @@ namespace GameViewCast
     {
         const string Folder = "Packages/com.sun.game-view-cast/Editor/";
         const string SessionKey = "com.sun.game-view-cast.active";
+        const string InputKey = SessionKey + ".touch";
+        const string MatchKey = SessionKey + ".match";
         static readonly int[] Sizes = { 854, 1280, 1920, 2560 };
         static readonly int[] Rates = { 5, 10, 15, 24, 30, 60 };
         [SerializeField] string address;
@@ -21,9 +23,16 @@ namespace GameViewCast
 
         [NonSerialized] CastServer server;
         [NonSerialized] FramePump pump;
+        [NonSerialized] TouchRouter router;
+        [NonSerialized] bool allowTouch;
+        [NonSerialized] string touchError;
+        [NonSerialized] bool matchScreen;
+        [NonSerialized] PhoneResolution phone;
+        [NonSerialized] string sizeError;
         [NonSerialized] Texture2D qr;
         [NonSerialized] string url, error;
-        Label state, info, stats, warning, endpoint, qualityValue;
+        Label state, info, stats, warning, endpoint, qualityValue, foot;
+        Toggle touch, match;
         VisualElement network, pairing, idle, badge;
         DropdownField adapters;
         Button action;
@@ -38,7 +47,7 @@ namespace GameViewCast
             if (!existing && !window.docked)
             {
                 var rect = window.position;
-                rect.size = new Vector2(398, 666);
+                rect.size = new Vector2(398, 736);
                 window.position = rect;
             }
             window.Show();
@@ -47,6 +56,7 @@ namespace GameViewCast
         void OnEnable()
         {
             EditorApplication.update += UpdateStream;
+            EditorApplication.playModeStateChanged += OnPlayMode;
             EditorApplication.quitting += Stop;
             EditorApplication.delayCall += Restore;
         }
@@ -54,7 +64,17 @@ namespace GameViewCast
         void Restore()
         {
             string token = SessionState.GetString(SessionKey, "");
-            if (server == null && token.Length > 0) StartCast(token);
+            if (server == null && token.Length > 0)
+            {
+                allowTouch = SessionState.GetBool(InputKey, false) && TouchRouter.Create != null;
+                matchScreen = SessionState.GetBool(MatchKey, false);
+                StartCast(token);
+            }
+        }
+
+        void OnPlayMode(PlayModeStateChange change)
+        {
+            if (change == PlayModeStateChange.ExitingPlayMode) router?.Suspend();
         }
 
         void OnDisable()
@@ -62,6 +82,7 @@ namespace GameViewCast
             EditorApplication.delayCall -= Restore;
             EditorApplication.quitting -= Stop;
             EditorApplication.update -= UpdateStream;
+            EditorApplication.playModeStateChanged -= OnPlayMode;
             Release();
         }
 
@@ -69,10 +90,15 @@ namespace GameViewCast
 
         void Release()
         {
+            router?.Dispose();
+            router = null;
             server?.Dispose();
             server = null;
             pump?.Dispose();
             pump = null;
+            try { phone?.Dispose(); }
+            catch (Exception ex) { sizeError = "请手动恢复 Game 分辨率。 " + ex.GetBaseException().Message; }
+            phone = null;
             if (qr) DestroyImmediate(qr);
             qr = null;
             url = null;
@@ -81,6 +107,11 @@ namespace GameViewCast
         void Stop()
         {
             SessionState.EraseString(SessionKey);
+            SessionState.EraseBool(InputKey);
+            SessionState.EraseBool(MatchKey);
+            matchScreen = false;
+            allowTouch = false;
+            touchError = null;
             Release();
             Refresh();
         }
@@ -106,7 +137,11 @@ namespace GameViewCast
                 qr = CreateQr(url);
                 server = new CastServer(address, port, token, page.text);
                 pump = new FramePump(server);
+                router = new TouchRouter(server);
+                phone = new PhoneResolution();
                 SessionState.SetString(SessionKey, token);
+                SessionState.SetBool(InputKey, allowTouch);
+                SessionState.SetBool(MatchKey, matchScreen);
                 Refresh();
             }
             catch (Exception ex)
@@ -122,7 +157,23 @@ namespace GameViewCast
             try
             {
                 if (server.Error != null) throw new InvalidOperationException(server.Error);
+                try { phone.Update(server, matchScreen); }
+                catch (Exception ex)
+                {
+                    matchScreen = false;
+                    SessionState.SetBool(MatchKey, false);
+                    sizeError = "已关闭分辨率匹配。 " + ex.GetBaseException().Message;
+                    phone.Restore();
+                }
                 pump.Tick(maxSide, fps, quality, flip);
+                try { router.Tick(allowTouch && pump.Notice == null, flip); }
+                catch (Exception ex)
+                {
+                    allowTouch = false;
+                    SessionState.SetBool(InputKey, false);
+                    router.Suspend();
+                    touchError = "已关闭触控。 " + ex.GetBaseException().Message;
+                }
             }
             catch (Exception ex)
             {
@@ -248,10 +299,30 @@ namespace GameViewCast
             var invert = Add(misc, new Toggle { text = "上下翻转", value = flip }, "grow");
             invert.RegisterValueChangedCallback(evt => flip = evt.newValue);
             Add(misc, new Button(GameViewSource.Show) { text = "显示 Game 视图" }, "small");
+            match = Add(Add(config, new VisualElement(), "line"), new Toggle { text = "匹配手机分辨率" }, "grow");
+            match.tooltip = "以第一台安卓客户端的全屏像素为准，随横竖屏切换。关闭后恢复 Game 原分辨率。传输清晰度仍受长边上限影响。";
+            match.RegisterValueChangedCallback(evt =>
+            {
+                matchScreen = evt.newValue;
+                sizeError = null;
+                if (server != null) SessionState.SetBool(MatchKey, matchScreen);
+                Refresh();
+            });
+            var inputRow = Add(config, new VisualElement(), "line");
+            touch = Add(inputRow, new Toggle { text = "允许手机触控（仅 Play 模式）" }, "grow");
+            touch.tooltip = "使用 Unity Input System。开启后持有本次链接的安卓客户端可操作游戏。停止投屏即关闭。";
+            touch.RegisterValueChangedCallback(evt =>
+            {
+                allowTouch = evt.newValue && TouchRouter.Create != null;
+                touchError = null;
+                if (server != null) SessionState.SetBool(InputKey, allowTouch);
+                if (!allowTouch) router?.Suspend();
+                Refresh();
+            });
             var bottom = Add(root, new VisualElement(), "bottom");
             warning = Add(bottom, new Label(), "warning");
             action = Add(bottom, new Button(() => { if (server == null) StartCast(NewToken()); else Stop(); }), "primary");
-            Add(bottom, new Label("只读预览  ·  HTTP 明文传输，请仅在可信局域网使用"), "foot");
+            foot = Add(bottom, new Label(), "foot");
             body.schedule.Execute(Refresh).Every(400);
             Refresh();
         }
@@ -268,11 +339,21 @@ namespace GameViewCast
             state.text = on ? (EditorApplication.isPlaying ? "Play 模式" : "编辑模式") : "未开启";
             code.image = qr;
             int count = server?.ViewerCount ?? 0;
-            info.text = count == 0 ? "手机扫码观看" : $"{count} 个页面正在观看";
+            info.text = count == 0 ? "手机扫码观看" : $"{count} 个客户端已连接";
             stats.text = count == 0 ? "等待连接" : pump?.Stats ?? "正在获取画面…";
             endpoint.text = $"{address}:{port}";
             endpoint.tooltip = "地址包含临时密钥，请使用右侧按钮复制完整链接。";
-            string note = error ?? pump?.Notice;
+            touch.SetEnabled(TouchRouter.Create != null);
+            match.SetValueWithoutNotify(matchScreen);
+            match.text = "匹配手机分辨率" + (phone?.Dimensions != null ? "  ·  " + phone.Dimensions :
+                matchScreen && on ? "  ·  等待安卓连接" : "");
+            touch.SetValueWithoutNotify(allowTouch);
+            foot.text = TouchRouter.Create == null ? "仅观看 · 触控需安装并启用 Unity Input System" :
+                allowTouch ? "持有链接的客户端可在 Play 模式操作游戏 · 仅限可信网络" :
+                "仅观看 · HTTP 明文传输，请仅在可信局域网使用";
+            string note = error ?? touchError ?? sizeError ?? phone?.Note ?? pump?.Notice;
+            if (note == null && on && allowTouch && EditorApplication.isPlaying && !Application.isFocused)
+                note = "请点击「显示 Game 视图」聚焦游戏，恢复手机触控。";
             if (!on && string.IsNullOrEmpty(address) && note == null) note = "未找到局域网 IPv4 地址，请联网后刷新。";
             warning.text = note ?? "";
             warning.style.display = note == null ? DisplayStyle.None : DisplayStyle.Flex;

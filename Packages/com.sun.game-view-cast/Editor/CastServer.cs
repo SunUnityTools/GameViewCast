@@ -10,24 +10,47 @@ using System.Threading;
 
 namespace GameViewCast
 {
-    // A read-only HTTP endpoint. No Unity calls run on the network threads.
+    internal struct CastTouch
+    {
+        public int X, Y;
+        public string Phase;
+    }
+
+    // HTTP preview is read-only by default. No Unity calls run on the network threads.
     internal sealed class CastServer : IDisposable
     {
+        sealed class Viewer
+        {
+            public string Id;
+            public long Seen, LastSequence;
+            public long ScreenSeen, ScreenOrder;
+            public int Width, Height;
+        }
+
         const int MaxClients = 16;
         const int TimeoutMs = 5000;
+        const int GestureTimeoutMs = 2000;
+        const int MaxTouches = 128;
+        const string InputHeader = "X-Cast-Input: touch\r\n";
         readonly TcpListener listener;
         readonly Thread acceptThread;
         readonly string host, root;
         readonly byte[] page;
         readonly object gate = new object();
         readonly HashSet<TcpClient> clients = new HashSet<TcpClient>();
-        readonly List<(string id, long seen)> viewers = new List<(string, long)>();
+        readonly List<Viewer> viewers = new List<Viewer>();
+        readonly List<CastTouch> touches = new List<CastTouch>();
         readonly Stopwatch timer = Stopwatch.StartNew();
         volatile bool stopped;
         volatile string error;
         long sequence = DateTime.UtcNow.Ticks;
+        long screenOrder;
         string frameId;
         byte[] frame;
+        bool inputEnabled;
+        Viewer gestureOwner;
+        CastTouch lastTouch;
+        long lastTouchTime;
 
         public string Error => error;
 
@@ -62,11 +85,140 @@ namespace GameViewCast
             {
                 lock (gate)
                 {
-                    long now = timer.ElapsedMilliseconds;
-                    for (int i = viewers.Count - 1; i >= 0; --i)
-                        if (now - viewers[i].seen >= TimeoutMs) viewers.RemoveAt(i);
+                    RemoveInactiveViewers(timer.ElapsedMilliseconds);
                     return viewers.Count;
                 }
+            }
+        }
+
+        // A valid Android report leases control for five seconds. Frame-only polling
+        // does not extend that lease. The earliest uninterrupted reporter wins.
+        public bool TryGetScreen(out int width, out int height)
+        {
+            lock (gate)
+            {
+                long now = timer.ElapsedMilliseconds;
+                Viewer owner = null;
+                foreach (Viewer viewer in viewers)
+                {
+                    if (viewer.Width == 0 || now - viewer.ScreenSeen >= TimeoutMs) continue;
+                    if (owner == null || viewer.ScreenOrder < owner.ScreenOrder) owner = viewer;
+                }
+                width = owner?.Width ?? 0;
+                height = owner?.Height ?? 0;
+                return owner != null;
+            }
+        }
+
+        public bool InputEnabled
+        {
+            get { lock (gate) return inputEnabled; }
+            set
+            {
+                lock (gate)
+                {
+                    if (stopped || value == inputEnabled) return;
+                    inputEnabled = value;
+                    gestureOwner = null;
+                    touches.Clear();
+                    Monitor.PulseAll(gate); // Advertise the change even on an idle frame.
+                }
+            }
+        }
+
+        public bool TryTakeTouch(out CastTouch touch)
+        {
+            lock (gate)
+            {
+                CancelExpiredGesture(timer.ElapsedMilliseconds);
+                if (touches.Count == 0)
+                {
+                    touch = default;
+                    return false;
+                }
+                touch = touches[0];
+                touches.RemoveAt(0);
+                return true;
+            }
+        }
+
+        // All viewer and gesture bookkeeping below runs with gate held.
+        Viewer FindViewer(string id)
+        {
+            foreach (Viewer viewer in viewers)
+                if (viewer.Id == id) return viewer;
+            return null;
+        }
+
+        void RemoveInactiveViewers(long now)
+        {
+            for (int i = viewers.Count - 1; i >= 0; --i)
+                if (now - viewers[i].Seen >= TimeoutMs) viewers.RemoveAt(i);
+        }
+
+        void RegisterViewer(string id, int width, int height)
+        {
+            long now = timer.ElapsedMilliseconds;
+            RemoveInactiveViewers(now);
+            var viewer = FindViewer(id);
+            if (viewer == null) viewer = new Viewer { Id = id };
+            else viewers.Remove(viewer);
+            if (viewers.Count >= 2 * MaxClients) viewers.RemoveAt(0);
+            viewer.Seen = now;
+            if (width >= 240 && width <= 4096 && height >= 240 && height <= 4096 &&
+                width * height <= 10000000)
+            {
+                if (viewer.Width == 0 || now - viewer.ScreenSeen >= TimeoutMs)
+                    viewer.ScreenOrder = ++screenOrder;
+                viewer.ScreenSeen = now;
+                viewer.Width = width;
+                viewer.Height = height;
+            }
+            viewers.Add(viewer);
+        }
+
+        void CancelExpiredGesture(long now)
+        {
+            if (gestureOwner == null) return;
+            if (now - lastTouchTime < GestureTimeoutMs && now - gestureOwner.Seen < TimeoutMs) return;
+            lastTouch.Phase = "cancel";
+            touches.Add(lastTouch);
+            gestureOwner = null;
+        }
+
+        string ReceiveTouch(string id, long seq, CastTouch touch)
+        {
+            lock (gate)
+            {
+                if (!inputEnabled || stopped) return "403 Forbidden";
+                long now = timer.ElapsedMilliseconds;
+                CancelExpiredGesture(now);
+                RemoveInactiveViewers(now);
+                Viewer viewer = FindViewer(id);
+                if (viewer == null) return "403 Forbidden";
+                if (seq <= viewer.LastSequence) return "409 Conflict";
+                viewer.LastSequence = seq;
+
+                if (touch.Phase == "down")
+                {
+                    // Always leave room for the last move and a terminal up/cancel.
+                    if (gestureOwner != null || touches.Count > MaxTouches - 3) return "409 Conflict";
+                    gestureOwner = viewer;
+                }
+                else if (gestureOwner != viewer) return "409 Conflict";
+
+                lastTouchTime = now;
+                if (touch.Phase == "move")
+                {
+                    // A stationary keepalive renews the gesture without synthesizing a drag.
+                    if (touch.X == lastTouch.X && touch.Y == lastTouch.Y) return "204 No Content";
+                    int last = touches.Count - 1;
+                    if (last >= 0 && touches[last].Phase == "move") touches.RemoveAt(last);
+                }
+                if (touch.Phase == "up" || touch.Phase == "cancel") gestureOwner = null;
+                touches.Add(touch);
+                lastTouch = touch;
+                return "204 No Content";
             }
         }
 
@@ -163,10 +315,10 @@ namespace GameViewCast
         {
             string[] lines = request.Split('\n');
             string[] parts = lines[0].TrimEnd().Split(' ');
-            if (parts.Length != 3 || parts[0] != "GET" || parts[2] != "HTTP/1.1")
+            if (parts.Length != 3 || (parts[0] != "GET" && parts[0] != "POST") || parts[2] != "HTTP/1.1")
                 return Send(output, "400 Bad Request", false);
 
-            bool keep = true, validHost = false;
+            bool keep = true, validHost = false, android = false;
             for (int i = 1; i < lines.Length; ++i)
             {
                 int colon = lines[i].IndexOf(':');
@@ -175,6 +327,11 @@ namespace GameViewCast
                 if (name == "transfer-encoding") return Send(output, "400 Bad Request", false);
                 string value = lines[i].Substring(colon + 1).Trim();
                 if (name == "content-length" && value != "0") return Send(output, "400 Bad Request", false);
+                if (name == "x-cast-client")
+                {
+                    if (android || value != "android") return Send(output, "400 Bad Request", false);
+                    android = true;
+                }
                 if (name == "connection" && value.Equals("close", StringComparison.OrdinalIgnoreCase))
                     keep = false;
                 if (name == "host")
@@ -187,35 +344,71 @@ namespace GameViewCast
             if (!validHost) return Send(output, "400 Bad Request", false);
 
             string path = parts[1];
+            if (parts[0] == "POST")
+            {
+                if (!path.StartsWith(root, StringComparison.Ordinal)) return Send(output, "404 Not Found", false);
+                if (!android || !path.StartsWith(root + "input?", StringComparison.Ordinal))
+                    return Send(output, "400 Bad Request", false);
+                string status = ParseTouch(path.Substring(root.Length + 6));
+                return Send(output, status, keep, null, status == "204 No Content" ? InputHeader : "");
+            }
             if (path == root) return Send(output, "200 OK", keep, page, "Content-Type: text/html; charset=utf-8\r\n");
             if (path + "/" == root) return Send(output, "302 Found", keep, null, "Location: " + root + "\r\n");
             if (!path.StartsWith(root + "frame?", StringComparison.Ordinal))
                 return Send(output, "404 Not Found", false);
 
-            string id = null, since = null;
+            string id = null, since = null, sw = null, sh = null;
             foreach (string arg in path.Substring(root.Length + 6).Split('&'))
             {
                 if (arg.StartsWith("id=", StringComparison.Ordinal)) id = arg.Substring(3);
                 if (arg.StartsWith("since=", StringComparison.Ordinal)) since = arg.Substring(6);
+                if (android && arg.StartsWith("sw=", StringComparison.Ordinal))
+                    sw = sw == null ? arg.Substring(3) : "";
+                if (android && arg.StartsWith("sh=", StringComparison.Ordinal))
+                    sh = sh == null ? arg.Substring(3) : "";
             }
             if (!ValidId(id)) return Send(output, "400 Bad Request", false);
+            int.TryParse(sw, NumberStyles.None, CultureInfo.InvariantCulture, out int width);
+            int.TryParse(sh, NumberStyles.None, CultureInfo.InvariantCulture, out int height);
 
             byte[] jpeg;
-            string current;
+            string current, headers;
             lock (gate)
             {
                 if (stopped) return false;
-                for (int i = viewers.Count - 1; i >= 0; --i)
-                    if (viewers[i].id == id) viewers.RemoveAt(i);
-                if (viewers.Count >= 2 * MaxClients) viewers.RemoveAt(0);
-                viewers.Add((id, timer.ElapsedMilliseconds));
+                RegisterViewer(id, width, height);
                 if (frame == null || frameId == since) Monitor.Wait(gate, 1000);
                 if (stopped) return false;
                 jpeg = frame;
                 current = frameId;
+                headers = inputEnabled ? InputHeader : "";
             }
-            if (jpeg == null || current == since) return Send(output, "204 No Content", keep);
-            return Send(output, "200 OK", keep, jpeg, "Content-Type: image/jpeg\r\nX-Frame-Id: " + current + "\r\n");
+            if (jpeg == null || current == since) return Send(output, "204 No Content", keep, null, headers);
+            return Send(output, "200 OK", keep, jpeg, headers + "Content-Type: image/jpeg\r\nX-Frame-Id: " + current + "\r\n");
+        }
+
+        string ParseTouch(string query)
+        {
+            const string bad = "400 Bad Request";
+            string[] fields = query.Split('&');
+            if (fields.Length != 5 || query.IndexOf('\0') >= 0) return bad;
+            var args = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (string field in fields)
+            {
+                int split = field.IndexOf('=');
+                if (split < 1) return bad;
+                string name = field.Substring(0, split);
+                if (args.ContainsKey(name)) return bad;
+                args.Add(name, field.Substring(split + 1));
+            }
+            var culture = CultureInfo.InvariantCulture;
+            if (!args.TryGetValue("id", out string id) || !ValidId(id) ||
+                !args.TryGetValue("seq", out string seq) || !long.TryParse(seq, NumberStyles.None, culture, out long n) || n <= 0 ||
+                !args.TryGetValue("x", out string x) || !int.TryParse(x, NumberStyles.None, culture, out int px) || px > 10000 ||
+                !args.TryGetValue("y", out string y) || !int.TryParse(y, NumberStyles.None, culture, out int py) || py > 10000 ||
+                !args.TryGetValue("phase", out string phase) ||
+                (phase != "down" && phase != "move" && phase != "up" && phase != "cancel")) return bad;
+            return ReceiveTouch(id, n, new CastTouch { X = px, Y = py, Phase = phase });
         }
 
         static bool ValidId(string value)
@@ -249,6 +442,9 @@ namespace GameViewCast
                 connections = new TcpClient[clients.Count];
                 clients.CopyTo(connections);
                 frame = null;
+                inputEnabled = false;
+                gestureOwner = null;
+                touches.Clear();
                 viewers.Clear();
                 Monitor.PulseAll(gate);
             }

@@ -1,0 +1,11 @@
+{
+  "name": "Sun.GameViewCast.Touch.Editor",
+  "rootNamespace": "GameViewCast",
+  "references": [ "Sun.GameViewCast.Editor", "Unity.InputSystem" ],
+  "includePlatforms": [ "Editor" ],
+  "autoReferenced": false,
+  "defineConstraints": [ "ENABLE_INPUT_SYSTEM", "CAST_HAS_INPUT" ],
+  "versionDefines": [
+    { "name": "com.unity.inputsystem", "expression": "1.0.0", "define": "CAST_HAS_INPUT" }
+  ]
+}

@@ -1,9 +1,9 @@
 {
   "name": "com.sun.game-view-cast",
   "displayName": "Game View Cast",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "unity": "6000.0",
-  "description": "Mirror the Unity Game view in a local browser in Edit and Play modes. Read-only, editor-only, with offline QR pairing.",
+  "description": "Preview the Game view on your LAN in Edit and Play modes. Optional single-touch input for the Android viewer in Play mode using Unity Input System. Editor only.",
   "keywords": ["editor", "gameview", "preview", "mobile", "streaming"],
   "dependencies": {
     "com.unity.modules.imageconversion": "1.0.0",
