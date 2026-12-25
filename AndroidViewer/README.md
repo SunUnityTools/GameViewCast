@@ -1,6 +1,12 @@
 # Android 查看器
 
-[下载 1.2.0 签名 APK](https://github.com/SunUnityTools/GameViewCast/releases/download/v1.2.0/GameViewCast-1.2.0.apk)。安装后在 Unity 点 **开始投屏 → 绑定手机**，用 App 扫码一次即可自动重连。详见[操作指南](../Packages/com.sun.game-view-cast/README.md)。
+[下载 1.3.0 签名 APK](https://github.com/SunUnityTools/GameViewCast/releases/download/v1.3.0/GameViewCast-1.3.0.apk)。安装后在 Unity 点 **开始投屏 → 绑定手机**，用 App 扫码一次即可自动重连。详见[操作指南](../Packages/com.sun.game-view-cast/README.md)。
+
+## 画质与触控
+
+搭配 1.3.0 插件，点右上角 **画质** 即可在极速、流畅、均衡、UI 高清、跟随电脑之间切换。默认流畅，支持查看显示帧率。进入 Play 且 Game 获得焦点时，默认自动启用触控。按一次系统返回键可退出触控并调档。只想看画面时，在画质菜单取消 **Play 时自动触控**。
+
+沿用 1.2.0 的绑定记录。连接旧插件时自动回退到逐帧请求，画质由电脑控制。
 
 ## 本地构建
 

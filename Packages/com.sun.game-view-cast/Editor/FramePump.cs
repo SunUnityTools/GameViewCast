@@ -8,11 +8,26 @@ using Object = UnityEngine.Object;
 
 namespace GameViewCast
 {
-    // A single slot bounds latency and memory, even if the GPU or encoder is slow.
+    // Pipeline live GPU readback with one CPU encoder. Never queue stale frames
+    // behind the encoder. High-resolution stills use just one GPU transfer.
     internal sealed class FramePump : IDisposable
     {
         readonly CastServer server;
-        readonly Action<AsyncGPUReadbackRequest> completed;
+        sealed class ReadSlot
+        {
+            internal readonly Action<AsyncGPUReadbackRequest> Completed;
+            internal AsyncGPUReadbackRequest Request;
+            internal bool Busy;
+            internal long Order;
+            internal ReadSlot(FramePump pump)
+            {
+                Completed = result => pump.Readback(this, result);
+            }
+        }
+
+        readonly ReadSlot[] slots;
+        long submitted, consumed;
+        int pending;
         RenderTexture scaled;
         Texture2D fallback;
         byte[] rgba, previous;
@@ -22,8 +37,7 @@ namespace GameViewCast
         volatile string format;
         const int MaxFrameBytes = 12 * 1024 * 1024;
         Task encode;
-        AsyncGPUReadbackRequest request;
-        bool pending, disposed, synchronous;
+        bool disposed, synchronous;
         int quality, frames;
         double next, sampleStart;
         public string Notice { get; private set; }
@@ -32,14 +46,14 @@ namespace GameViewCast
         internal FramePump(CastServer server)
         {
             this.server = server;
-            completed = Readback;
+            slots = new[] { new ReadSlot(this), new ReadSlot(this), new ReadSlot(this) };
             synchronous = !SystemInfo.supportsAsyncGPUReadback;
         }
 
         internal void Tick(int maxSide, int fps, int jpegQuality, bool invert, bool refineStill = false)
         {
-            if (disposed || pending || (encode != null && !encode.IsCompleted)) return;
-            if (encode != null)
+            if (disposed) return;
+            if (encode != null && encode.IsCompleted)
             {
                 encode.GetAwaiter().GetResult();
                 encode = null;
@@ -48,6 +62,7 @@ namespace GameViewCast
             double now = EditorApplication.timeSinceStartup;
             if (server.ViewerCount == 0)
             {
+                if (pending != 0 || encode != null) return;
                 if (scaled)
                 {
                     server.ClearFrame();
@@ -58,13 +73,17 @@ namespace GameViewCast
                 sampleStart = now;
                 return;
             }
-            if (now < next || EditorApplication.isCompiling || EditorApplication.isUpdating) return;
+            bool busy = pending != 0 || encode != null;
+            if (busy && (refine || refineStill || synchronous)) return;
+            if (now < next || pending == slots.Length || EditorApplication.isCompiling || EditorApplication.isUpdating) return;
             double step = 1.0 / fps;
-            next = next + step > now ? next + step : now + step;
+            // Carry fractional intervals across editor ticks. Never burst after a pause.
+            next = Math.Max(next + step, now + step * 0.18);
             var source = GameViewSource.GetFrame(out string message);
             Notice = message;
             if (!source)
             {
+                if (busy) return;
                 server.ClearFrame();
                 havePrevious = false;
                 Stats = null;
@@ -74,6 +93,7 @@ namespace GameViewCast
             bool supportsHD = server.SupportsHD;
             if (hd != supportsHD || refine != refineStill)
             {
+                if (busy) return;
                 havePrevious = false;
                 hd = supportsHD;
                 refine = refineStill;
@@ -90,6 +110,8 @@ namespace GameViewCast
             }
             if (!scaled || scaled.width != width || scaled.height != height)
             {
+                // The GPU can still reference the old target during rotation.
+                if (busy) return;
                 ReleaseTextures();
                 scaled = new RenderTexture(width, height, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB)
                     { name = "Game View Cast", hideFlags = HideFlags.HideAndDontSave };
@@ -118,8 +140,16 @@ namespace GameViewCast
 
                 if (!synchronous)
                 {
-                    request = AsyncGPUReadback.Request(scaled, 0, TextureFormat.RGBA32, completed);
-                    pending = true;
+                    foreach (var slot in slots)
+                    {
+                        if (slot.Busy) continue;
+                        slot.Busy = true;
+                        slot.Order = ++submitted;
+                        pending++;
+                        try { slot.Request = AsyncGPUReadback.Request(scaled, 0, TextureFormat.RGBA32, slot.Completed); }
+                        catch { slot.Busy = false; pending--; throw; }
+                        break;
+                    }
                 }
                 else
                 {
@@ -138,11 +168,20 @@ namespace GameViewCast
             }
         }
 
-        void Readback(AsyncGPUReadbackRequest result)
+        void Readback(ReadSlot slot, AsyncGPUReadbackRequest result)
         {
-            pending = false;
-            if (disposed) return;
+            slot.Busy = false;
+            pending--;
+            if (disposed || slot.Order <= consumed) return;
             if (result.hasError) { synchronous = true; return; }
+            // The worker owns rgba until completion; don't stall the editor waiting for it.
+            if (encode != null)
+            {
+                if (!encode.IsCompleted || encode.IsFaulted || encode.IsCanceled) return;
+                encode = null;
+                frames++;
+            }
+            consumed = slot.Order;
             result.GetData<byte>().CopyTo(rgba);
             EncodeFrame();
         }
@@ -151,8 +190,7 @@ namespace GameViewCast
         {
             uint width = (uint)scaled.width, height = (uint)scaled.height;
             double now = EditorApplication.timeSinceStartup;
-            // The next capture waits for this worker. Both buffers stay owned by
-            // this job even if the window closes while a PNG is being encoded.
+            // Refine only in the HD preset. Motion presets skip full-frame comparisons.
             var pixels = rgba;
             bool checkStill = hd && refine;
             var prior = checkStill ? previous : null;
@@ -218,7 +256,8 @@ namespace GameViewCast
         public void Dispose()
         {
             disposed = true;
-            if (pending && !request.done) request.WaitForCompletion();
+            foreach (var slot in slots)
+                if (slot.Busy && !slot.Request.done) slot.Request.WaitForCompletion();
             ReleaseTextures();
         }
     }

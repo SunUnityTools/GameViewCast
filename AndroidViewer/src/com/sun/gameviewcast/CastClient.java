@@ -5,9 +5,9 @@ import android.graphics.BitmapFactory;
 import android.os.Handler;
 import android.os.Looper;
 
-import java.io.EOFException;
+import java.io.BufferedInputStream;
+import java.io.DataInputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.Proxy;
 import java.net.URL;
@@ -21,12 +21,14 @@ import java.util.regex.Pattern;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
-/** One frame poll and one independent, ordered touch stream per connection. */
+/** Read, decode and post touches independently, dropping stale frames at both handoffs. */
 final class CastClient {
     interface Listener {
         void onFrame(Bitmap bitmap, boolean canTouch);
         void onStatus(String message);
         default void onPaired(String binding) { }
+        default void onStreamState(boolean streaming, boolean controlsMode) { }
+        default void onPermission(boolean canTouch) { }
     }
 
     private static final String OCTET = "(0|[1-9][0-9]{0,2})";
@@ -67,6 +69,7 @@ final class CastClient {
     private final Listener listener;
     private volatile Session current;
     private volatile String screenQuery = "";
+    private volatile String mode = "smooth";
 
     CastClient(String normalizedUrl, Listener listener) {
         endpoint = normalize(normalizedUrl);
@@ -81,11 +84,17 @@ final class CastClient {
         screenQuery = width > 0 && height > 0 ? "&sw=" + width + "&sh=" + height : "";
     }
 
+    void setMode(String value) {
+        if ("fast".equals(value) || "smooth".equals(value) || "balanced".equals(value)
+                || "hd".equals(value) || "editor".equals(value)) mode = value;
+    }
+
     synchronized void start() {
         if (current != null) return;
         Session session = new Session();
         current = session;
         session.controls.start();
+        session.decoder.start();
         session.frames.start();
     }
 
@@ -94,6 +103,7 @@ final class CastClient {
         current = null;
         if (session == null) return;
         session.frames.interrupt();
+        session.decoder.interrupt();
         synchronized (session.queue) {
             session.queue.clear();
             session.queue.notifyAll();
@@ -149,19 +159,53 @@ final class CastClient {
         }
     }
 
+    private static final class Packet {
+        byte[] data = new byte[0];
+        int length;
+        HttpURLConnection source;
+
+        void read(DataInputStream in, int size) throws IOException {
+            if (size < 4 || size > 12 * 1024 * 1024) throw new IOException("Bad image size");
+            if (data.length < size) data = new byte[(size + 65535) & ~65535];
+            in.readFully(data, 0, size);
+            length = size;
+        }
+
+        Bitmap decode() throws IOException {
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(data, 0, length, opts);
+            if (!("image/jpeg".equals(opts.outMimeType) || "image/png".equals(opts.outMimeType))
+                    || opts.outWidth <= 0 || opts.outHeight <= 0 || opts.outWidth > 4096
+                    || opts.outHeight > 4096 || opts.outWidth * opts.outHeight > 10000000) throw new IOException();
+            opts.inJustDecodeBounds = false;
+            Bitmap image = BitmapFactory.decodeByteArray(data, 0, length, opts);
+            if (image == null) throw new IOException();
+            return image;
+        }
+    }
+
     private final class Session {
         final String id = UUID.randomUUID().toString().replace("-", "");
         final Thread frames = new Thread(this::poll, "Cast frames");
         final Thread controls = new Thread(this::sendInputs, "Cast touch");
+        final Thread decoder = new Thread(this::decodeLatest, "Cast decoder");
         volatile HttpURLConnection polling;
         volatile boolean allowed;
         volatile String base = pairing ? null : endpoint;
-        byte[] encoded = new byte[0];
+        // At most one buffer each for reading, waiting to decode and decoding.
+        final Object slot = new Object();
+        final ArrayDeque<Packet> free = new ArrayDeque<>(2);
+        Packet ready;
+        Packet reading = new Packet();
+        volatile HttpURLConnection invalid;
         String since = "0";
 
         // Guarded by CastClient.this. Only the newest decoded frame waits for the UI.
         Bitmap pending;
         boolean scheduled, confirmed, notified;
+        boolean haveStreamState, streaming, controlsMode, permissionKnown;
+        boolean permissionShown, stateDirty;
         String status = "正在连接 Unity…", hint = "", shown;
         final Runnable deliver = () -> {
             synchronized (CastClient.this) {
@@ -172,9 +216,19 @@ final class CastClient {
                     listener.onPaired(endpoint);
                     if (current != this) return;
                 }
+                if (stateDirty) {
+                    stateDirty = false;
+                    listener.onStreamState(streaming, controlsMode);
+                    if (current != this) return;
+                }
                 Bitmap image = pending;
                 pending = null;
                 if (image != null) listener.onFrame(image, allowed);
+                if (current == this && haveStreamState && (!permissionKnown || permissionShown != allowed)) {
+                    permissionKnown = true;
+                    permissionShown = allowed;
+                    listener.onPermission(permissionShown);
+                }
                 String message = status.isEmpty() ? hint : status;
                 if (current == this && !message.equals(shown)) {
                     shown = message;
@@ -186,6 +240,20 @@ final class CastClient {
 
         void schedule() {
             if (!scheduled) scheduled = main.post(deliver);
+        }
+
+        void state(boolean live, boolean owner, boolean input) {
+            if (input) allowed = true;
+            else if (allowed) disable();
+            synchronized (CastClient.this) {
+                if (current != this) return;
+                if (!haveStreamState || streaming != live || controlsMode != owner) {
+                    haveStreamState = stateDirty = true;
+                    streaming = live;
+                    controlsMode = owner;
+                }
+                if (stateDirty || !permissionKnown || permissionShown != input) schedule();
+            }
         }
 
         void publish(Bitmap image, String message) {
@@ -233,46 +301,66 @@ final class CastClient {
                 try {
                     if (base == null) authenticate();
                     if (current != this) return;
-                    HttpURLConnection c = open(base + "frame?id=" + id + "&since=" + since + screenQuery, 4000);
+                    String screen = screenQuery;
+                    String selected = mode;
+                    HttpURLConnection c = open(base + "frame?id=" + id + "&since=" + since + screen, 4000);
+                    c.setRequestProperty("X-Cast-Stream", "1");
+                    c.setRequestProperty("X-Cast-Mode", selected);
+                    boolean reusable = false;
                     polling = c;
                     try {
                         if (current != this) return;
                         int code = c.getResponseCode();
                         expired = code == 404;
                         if (code != 200 && code != 204) throw new IOException();
-                        if (pairing && !confirmed) {
+                        if (pairing) {
                             if (!"1".equals(c.getHeaderField("X-Cast-Paired"))) throw new IOException();
                             synchronized (CastClient.this) {
                                 if (current != this) return;
-                                confirmed = true;
-                                schedule();
+                                if (!confirmed) {
+                                    confirmed = true;
+                                    schedule();
+                                }
                             }
                         }
+                        if ("1".equals(c.getHeaderField("X-Cast-Stream"))) {
+                            if (code != 200 || !"application/x-gameviewcast-stream".equals(c.getContentType()))
+                                throw new IOException("Invalid cast stream");
+                            since = "0";
+                            receiveStream(c, screen, selected);
+                            retry = 350;
+                            continue;
+                        }
+                        // Older plugins ignore the stream headers and return a conventional long poll.
                         boolean input = "touch".equals(c.getHeaderField("X-Cast-Input"));
                         if (code == 204) {
                             // Idle UI frames can stay visible indefinitely. A permission change
                             // still needs one full frame to refresh the touch controls.
                             if (input != allowed) since = "0";
-                            if (!input) disable();
+                            state(false, false, input && allowed);
                             if (!"1".equals(c.getHeaderField("X-Cast-Unchanged")))
                                 publish(null, "等待 Unity 画面…");
+                            c.getInputStream().close();
                         } else {
                             String next = c.getHeaderField("X-Frame-Id");
                             if (next == null || !FRAME_ID.matcher(next).matches()) throw new IOException();
-                            Bitmap image = decode(c);
-                            if (input) allowed = true;
-                            else disable();
+                            try (DataInputStream in = new DataInputStream(c.getInputStream())) {
+                                reading.read(in, c.getContentLength());
+                            }
+                            Bitmap image = reading.decode();
+                            state(false, false, input);
                             since = next;
                             publish(image, "");
                         }
+                        reusable = true;
                         retry = 350;
                     } finally {
                         polling = null;
-                        c.disconnect();
+                        if (!reusable) c.disconnect();
                     }
                 } catch (IOException | RuntimeException e) {
                     if (current != this) return;
-                    disable();
+                    state(false, false, false);
                     since = "0";
                     if (pairing) {
                         base = null;
@@ -286,28 +374,62 @@ final class CastClient {
             }
         }
 
-        Bitmap decode(HttpURLConnection c) throws IOException {
-            int length = c.getContentLength();
-            if (length < 4 || length > 12 * 1024 * 1024) throw new IOException();
-            if (encoded.length < length) encoded = new byte[(length + 65535) & ~65535];
-            try (InputStream in = c.getInputStream()) {
-                for (int pos = 0; pos < length;) {
-                    if (current != this) throw new IOException();
-                    int n = in.read(encoded, pos, length - pos);
-                    if (n <= 0) throw new EOFException();
-                    pos += n;
+        void receiveStream(HttpURLConnection c, String screen, String selected) throws IOException {
+            // A mode or rotation change takes effect by reopening just this HTTP stream.
+            // Keep the viewer ID, session proof and independent touch sender intact.
+            DataInputStream in = new DataInputStream(new BufferedInputStream(c.getInputStream(), 32768));
+            while (current == this && screen.equals(screenQuery) && selected.equals(mode)) {
+                int flags = in.readInt(), length = in.readInt();
+                if (invalid == c || (flags & ~7) != 0) throw new IOException("Bad cast frame");
+                boolean waiting = length == 0 && (flags & 2) == 0;
+                state(true, (flags & 4) != 0, (flags & 1) != 0 && !waiting);
+                if (length == 0) {
+                    if (waiting) publish(null, "等待 Unity 画面…");
+                    continue;
+                }
+                reading.read(in, length);
+                if (current != this || !screen.equals(screenQuery) || !selected.equals(mode)) return;
+                synchronized (slot) {
+                    Packet next = ready != null ? ready : free.pollFirst();
+                    reading.source = c;
+                    ready = reading;
+                    reading = next == null ? new Packet() : next;
+                    reading.source = null;
+                    slot.notify();
                 }
             }
-            BitmapFactory.Options opts = new BitmapFactory.Options();
-            opts.inJustDecodeBounds = true;
-            BitmapFactory.decodeByteArray(encoded, 0, length, opts);
-            if (!("image/jpeg".equals(opts.outMimeType) || "image/png".equals(opts.outMimeType))
-                    || opts.outWidth <= 0 || opts.outHeight <= 0 || opts.outWidth > 4096
-                    || opts.outHeight > 4096 || opts.outWidth * opts.outHeight > 10000000) throw new IOException();
-            opts.inJustDecodeBounds = false;
-            Bitmap image = BitmapFactory.decodeByteArray(encoded, 0, length, opts);
-            if (image == null) throw new IOException();
-            return image;
+        }
+
+        void decodeLatest() {
+            while (current == this) {
+                Packet packet;
+                synchronized (slot) {
+                    while (ready == null && current == this) {
+                        try { slot.wait(); }
+                        catch (InterruptedException stopped) { return; }
+                    }
+                    if (current != this) return;
+                    packet = ready;
+                    ready = null;
+                }
+                try {
+                    if (packet.source != polling) continue;
+                    Bitmap image = packet.decode();
+                    synchronized (CastClient.this) {
+                        if (packet.source == polling) publish(image, "");
+                        else image.recycle();
+                    }
+                } catch (IOException | RuntimeException malformed) {
+                    // Stop the active reader; the network worker handles retries and pairing.
+                    if (packet.source == polling) {
+                        invalid = packet.source;
+                        packet.source.disconnect();
+                    }
+                } finally {
+                    packet.source = null;
+                    synchronized (slot) { free.addLast(packet); }
+                }
+            }
         }
 
         final ArrayDeque<Point> queue = new ArrayDeque<>();
@@ -407,7 +529,12 @@ final class CastClient {
                 c.setDoOutput(true);
                 c.setFixedLengthStreamingMode(0);
                 c.getOutputStream().close();
-                return c.getResponseCode();
+                int result = c.getResponseCode();
+                if (result == 204) {
+                    c.getInputStream().close();
+                    c = null; // Hand a successful keep-alive connection back to the HTTP pool.
+                }
+                return result;
             } catch (IOException | RuntimeException failure) {
                 return -1;
             } finally {

@@ -17,8 +17,8 @@ namespace GameViewCast
         const string MatchKey = SessionKey + ".match";
         const string BindingPrefix = "com.sun.game-view-cast.bound.v1.";
         static readonly int[] Sizes = { 854, 1280, 1920, 2560, 3200, 4096 };
-        static readonly List<string> Presets = new List<string> { "UI 高清", "流畅试玩", "自定义" };
-        [SerializeField] int preset;
+        static readonly List<string> Presets = new List<string> { "UI 高清", "流畅", "自定义", "极速", "均衡" };
+        [SerializeField] int preset = 1;
         [SerializeField] bool matchScreen = true;
         static readonly int[] Rates = { 5, 10, 15, 24, 30, 60 };
         [SerializeField] string address;
@@ -28,7 +28,7 @@ namespace GameViewCast
         [NonSerialized] CastServer server;
         [NonSerialized] FramePump pump;
         [NonSerialized] TouchRouter router;
-        [NonSerialized] bool allowTouch;
+        [SerializeField] bool allowTouch = true;
         [NonSerialized] string touchError;
         [NonSerialized] string boundKey;
         [NonSerialized] double pairingEnd;
@@ -75,7 +75,7 @@ namespace GameViewCast
             string token = SessionState.GetString(SessionKey, "");
             if (server == null && token.Length > 0)
             {
-                allowTouch = SessionState.GetBool(InputKey, false) && TouchRouter.Create != null;
+                allowTouch = SessionState.GetBool(InputKey, allowTouch);
                 matchScreen = SessionState.GetBool(MatchKey, matchScreen);
                 StartCast(token);
             }
@@ -121,7 +121,6 @@ namespace GameViewCast
             SessionState.EraseString(SessionKey);
             SessionState.EraseBool(InputKey);
             SessionState.EraseBool(MatchKey);
-            allowTouch = false;
             touchError = null;
             Release();
             Refresh();
@@ -148,6 +147,7 @@ namespace GameViewCast
                 qr = CreateQr(url);
                 server = new CastServer(address, port, token, page.text);
                 boundKey = EditorPrefs.GetString(BindingPrefix + port, "");
+                server.RequirePairingForInput = true;
                 server.ConfigurePairing(boundKey);
                 pump = new FramePump(server);
                 router = new TouchRouter(server);
@@ -161,6 +161,29 @@ namespace GameViewCast
             {
                 error = ex is SocketException ? "无法监听该地址。请刷新网卡或更换端口。 " + ex.Message : ex.GetBaseException().Message;
                 Stop();
+            }
+        }
+
+        // The phone selects a transmission profile. The Game view keeps the
+        // real window dimensions for UI layout and normalized touch events.
+        (int side, int rate, int jpeg, bool still, string title) Profile(string mode)
+        {
+            int index;
+            switch (mode)
+            {
+                case "hd": index = 0; break;
+                case "smooth": index = 1; break;
+                case "fast": index = 3; break;
+                case "balanced": index = 4; break;
+                default: index = preset; break;
+            }
+            switch (index)
+            {
+                case 0: return (4096, 10, 95, true, "UI 高清");
+                case 2: return (maxSide, fps, quality, false, "自定义");
+                case 3: return (960, 60, 65, false, "极速");
+                case 4: return (1600, 30, 85, false, "均衡");
+                default: return (1280, 30, 76, false, "流畅");
             }
         }
 
@@ -179,9 +202,8 @@ namespace GameViewCast
                     sizeError = "已关闭分辨率匹配。 " + ex.GetBaseException().Message;
                     phone.Restore();
                 }
-                if (preset == 0) pump.Tick(4096, 10, 95, flip, true);
-                else if (preset == 1) pump.Tick(1280, 24, 80, flip);
-                else pump.Tick(maxSide, fps, quality, flip);
+                var profile = Profile(server.RequestedMode);
+                pump.Tick(profile.side, profile.rate, profile.jpeg, flip, profile.still);
                 try { router.Tick(allowTouch && pump.Notice == null, flip); }
                 catch (Exception ex)
                 {
@@ -360,16 +382,11 @@ namespace GameViewCast
             bindingNote.style.marginTop = 4;
             var config = Add(body, new VisualElement(), "panel");
             Add(config, new Label("画面设置"), "section");
-            var modes = Add(Row(config, "画面模式"), new DropdownField(Presets, preset), "grow");
+            var modes = Add(Row(config, "电脑预设"), new DropdownField(Presets, preset), "grow");
+            modes.tooltip = "安卓 App 可直接切换画质。选择「跟随电脑」后使用此预设。浏览器及旧版 App 默认跟随电脑。";
             modes.RegisterValueChangedCallback(evt =>
             {
                 preset = Presets.IndexOf(evt.newValue);
-                if (preset == 0)
-                {
-                    matchScreen = true;
-                    sizeError = null;
-                    if (server != null) SessionState.SetBool(MatchKey, true);
-                }
                 Refresh();
             });
             modeNote = Add(config, new Label(), "hint");
@@ -395,7 +412,7 @@ namespace GameViewCast
             });
             var inputRow = Add(config, new VisualElement(), "line");
             touch = Add(inputRow, new Toggle { text = "允许手机触控（仅 Play 模式）" }, "grow");
-            touch.tooltip = "使用 Unity Input System。开启后持有本次链接的安卓客户端可操作游戏。停止投屏即关闭。";
+            touch.tooltip = "仅在 Play 中且 Game 有焦点时生效。有绑定时仅允许绑定手机触控，无绑定时允许临时连接的安卓客户端触控。";
             touch.RegisterValueChangedCallback(evt =>
             {
                 allowTouch = evt.newValue && TouchRouter.Create != null;
@@ -432,10 +449,12 @@ namespace GameViewCast
                 paired ? "已绑定  ·  本机同端口跨工程可用，开启投屏后打开 App 自动重连。" :
                 "绑定后本机同端口的工程可共用一台手机。仅在开启投屏时连接。";
             custom.style.display = preset == 2 ? DisplayStyle.Flex : DisplayStyle.None;
-            modeNote.style.display = preset == 2 ? DisplayStyle.None : DisplayStyle.Flex;
-            modeNote.text = preset == 1 ? "1280 px  ·  24 fps  ·  JPEG 80" :
-                on && server.ViewerCount > 0 && !server.SupportsHD ? "旧客户端已连接，暂用 2560 px 上限和 JPEG 95。" :
-                "原尺寸优先，最高 4096 px  ·  10 fps\n动态 JPEG 95  ·  静止后自动切换无损 PNG";
+            string request = server?.RequestedMode;
+            var profile = Profile(request);
+            bool legacy = on && server.ViewerCount > 0 && !server.SupportsHD;
+            string source = request == null ? "电脑" : "手机";
+            modeNote.text = $"{source} · {profile.title}   {Math.Min(profile.side, legacy ? 2560 : 4096)} px 上限  ·  {profile.rate} fps" +
+                (profile.still ? (legacy ? "  ·  JPEG" : "  ·  静止无损") : "");
             int count = server?.ViewerCount ?? 0;
             info.text = pending ? $"请用 App 扫码绑定  ·  {Math.Max(0, (int)Math.Ceiling(pairingEnd - EditorApplication.timeSinceStartup))} 秒" :
                 count == 0 ? (paired ? "打开已绑定的 App 即可连接" : "临时观看码  ·  长期使用请点「绑定手机」") : $"{count} 个客户端已连接";
@@ -446,9 +465,10 @@ namespace GameViewCast
             match.SetValueWithoutNotify(matchScreen);
             match.text = "匹配手机分辨率" + (phone?.Dimensions != null ? "  ·  " + phone.Dimensions :
                 matchScreen && on ? "  ·  等待安卓连接" : "");
-            touch.SetValueWithoutNotify(allowTouch);
+            touch.SetValueWithoutNotify(allowTouch && TouchRouter.Create != null);
             foot.text = TouchRouter.Create == null ? "仅观看 · 触控需安装并启用 Unity Input System" :
-                allowTouch ? "持有链接的客户端可在 Play 模式操作游戏 · 仅限可信网络" :
+                allowTouch ? (paired ? "Play 触控仅限绑定手机  ·  仅在可信局域网使用" :
+                    "未绑定时，持有链接的安卓客户端可在 Play 模式操作游戏。") :
                 "仅观看 · HTTP 明文传输，请仅在可信局域网使用";
             string note = error ?? touchError ?? sizeError ?? phone?.Note ?? pump?.Notice;
             if (note == null && on && allowTouch && EditorApplication.isPlaying && !Application.isFocused)

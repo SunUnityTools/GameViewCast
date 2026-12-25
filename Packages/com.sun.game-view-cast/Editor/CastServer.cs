@@ -18,7 +18,7 @@ namespace GameViewCast
         internal bool Paired;
     }
 
-    // HTTP preview is read-only by default. No Unity calls run on the network threads.
+    // No Unity calls run on the network threads.
     internal sealed class CastServer : IDisposable
     {
         sealed class Viewer
@@ -28,6 +28,9 @@ namespace GameViewCast
             public long ScreenSeen, ScreenOrder;
             public int Width, Height;
             public bool Paired, HD;
+            public TcpClient Stream;
+            public string Mode;
+            public long StreamOrder;
         }
 
         const int MaxClients = 16;
@@ -35,6 +38,7 @@ namespace GameViewCast
         const int GestureTimeoutMs = 2000;
         const int MaxTouches = 128;
         const int PairingTimeoutMs = 90000;
+        const int HeartbeatMs = 500;
         const string InputHeader = "X-Cast-Input: touch\r\n";
         readonly TcpListener listener;
         readonly Thread acceptThread;
@@ -54,7 +58,7 @@ namespace GameViewCast
         bool framePng, frameRequiresHD;
         string pairedKey, pairedRoot, pendingKey, pendingRoot;
         long pendingUntil;
-        bool inputEnabled;
+        bool inputEnabled, requirePairingForInput;
         Viewer gestureOwner;
         CastTouch lastTouch, delivered;
         long lastTouchTime;
@@ -115,6 +119,33 @@ namespace GameViewCast
             }
         }
 
+        // Encoding is shared. An active bound app takes precedence; otherwise
+        // let the earliest streaming app control the preset until it leaves.
+        Viewer ModeOwner(long now)
+        {
+            Viewer owner = null;
+            foreach (var viewer in viewers)
+            {
+                if (viewer.Stream == null || now - viewer.Seen >= TimeoutMs) continue;
+                if (owner == null || viewer.Paired && !owner.Paired ||
+                    viewer.Paired == owner.Paired && viewer.StreamOrder < owner.StreamOrder)
+                    owner = viewer;
+            }
+            return owner;
+        }
+
+        internal string RequestedMode
+        {
+            get
+            {
+                lock (gate)
+                {
+                    string mode = ModeOwner(timer.ElapsedMilliseconds)?.Mode;
+                    return mode == "editor" ? null : mode;
+                }
+            }
+        }
+
         static string Hex(byte[] bytes) => BitConverter.ToString(bytes).Replace("-", "").ToLowerInvariant();
 
         // The long-lived secret is shared out of band via QR. Only a session-scoped
@@ -168,30 +199,53 @@ namespace GameViewCast
             pairedKey = key;
             pairedRoot = path;
             viewers.RemoveAll(v => v.Paired);
-            if (gestureOwner?.Paired == true) gestureOwner = null;
-            touches.RemoveAll(t => t.Paired);
-            // Preserve any queued ordinary viewer input, but cancel a bound finger
-            // already delivered to the game before another gesture can start.
-            if (delivered.Paired && (delivered.Phase == "down" || delivered.Phase == "move"))
-            {
-                delivered.Phase = "cancel";
-                delivered.Paired = false;
-                touches.Insert(0, delivered);
-            }
+            CancelInput(true);
+            if (requirePairingForInput && key != null) CancelInput(false);
             Monitor.PulseAll(gate);
         }
 
+        // An active finger needs a final cancel even when its queued release is discarded.
+        void CancelInput(bool paired)
+        {
+            if (gestureOwner?.Paired == paired) gestureOwner = null;
+            touches.RemoveAll(t => t.Paired == paired);
+            if (delivered.Paired == paired && (delivered.Phase == "down" || delivered.Phase == "move"))
+            {
+                var cancel = delivered;
+                cancel.Phase = "cancel";
+                touches.Insert(0, cancel);
+            }
+        }
+
+        internal bool RequirePairingForInput
+        {
+            get { lock (gate) return requirePairingForInput; }
+            set
+            {
+                lock (gate)
+                {
+                    if (stopped || value == requirePairingForInput) return;
+                    requirePairingForInput = value;
+                    if (value && pairedRoot != null) CancelInput(false);
+                    Monitor.PulseAll(gate);
+                }
+            }
+        }
+
+        bool InputAllowed(bool paired) => inputEnabled && (!requirePairingForInput || pairedRoot == null || paired);
+
         // A valid Android report leases control for five seconds. Frame-only polling
-        // does not extend that lease. The earliest uninterrupted reporter wins.
+        // does not extend that lease. Prefer the active bound stream, then the first reporter.
         public bool TryGetScreen(out int width, out int height)
         {
             lock (gate)
             {
                 long now = timer.ElapsedMilliseconds;
-                Viewer owner = null;
+                Viewer active = ModeOwner(now), owner = null;
                 foreach (Viewer viewer in viewers)
                 {
                     if (viewer.Width == 0 || now - viewer.ScreenSeen >= TimeoutMs) continue;
+                    if (viewer == active && viewer.Paired) { owner = viewer; break; }
                     if (owner == null || viewer.ScreenOrder < owner.ScreenOrder) owner = viewer;
                 }
                 width = owner?.Width ?? 0;
@@ -247,18 +301,21 @@ namespace GameViewCast
                 if (now - viewers[i].Seen >= TimeoutMs) viewers.RemoveAt(i);
         }
 
-        void RegisterViewer(string id, int width, int height, bool paired, bool hd)
+        static bool ValidSize(int width, int height) =>
+            width >= 240 && width <= 4096 && height >= 240 && height <= 4096 && width * height <= 10000000;
+
+        Viewer RegisterViewer(string id, int width, int height, bool paired, bool hd)
         {
             long now = timer.ElapsedMilliseconds;
             RemoveInactiveViewers(now);
             var viewer = FindViewer(id, paired);
             if (viewer == null) viewer = new Viewer { Id = id, Paired = paired };
             else viewers.Remove(viewer);
-            if (viewers.Count >= 2 * MaxClients) viewers.RemoveAt(0);
+            // Streaming clients register only once. Never evict one to admit a short poll.
+            if (viewers.Count >= 2 * MaxClients) viewers.RemoveAt(viewers.FindIndex(v => v.Stream == null));
             viewer.Seen = now;
             viewer.HD = hd;
-            if (width >= 240 && width <= 4096 && height >= 240 && height <= 4096 &&
-                width * height <= 10000000)
+            if (ValidSize(width, height))
             {
                 if (viewer.Width == 0 || now - viewer.ScreenSeen >= TimeoutMs)
                     viewer.ScreenOrder = ++screenOrder;
@@ -267,6 +324,7 @@ namespace GameViewCast
                 viewer.Height = height;
             }
             viewers.Add(viewer);
+            return viewer;
         }
 
         void CancelExpiredGesture(long now)
@@ -284,7 +342,7 @@ namespace GameViewCast
             {
                 touch.Paired = route != root;
                 if (touch.Paired && route != pairedRoot) return "404 Not Found";
-                if (!inputEnabled || stopped) return "403 Forbidden";
+                if (!InputAllowed(touch.Paired) || stopped) return "403 Forbidden";
                 long now = timer.ElapsedMilliseconds;
                 CancelExpiredGesture(now);
                 RemoveInactiveViewers(now);
@@ -378,7 +436,7 @@ namespace GameViewCast
                     while (!stopped)
                     {
                         string request = ReadHeader(input, buffer);
-                        if (request == null || !Respond(request, stream)) break;
+                        if (request == null || !Respond(request, stream, client)) break;
                     }
                 }
             }
@@ -409,14 +467,15 @@ namespace GameViewCast
             return null;
         }
 
-        bool Respond(string request, Stream output)
+        bool Respond(string request, Stream output, TcpClient client)
         {
             string[] lines = request.Split('\n');
             string[] parts = lines[0].TrimEnd().Split(' ');
             if (parts.Length != 3 || (parts[0] != "GET" && parts[0] != "POST") || parts[2] != "HTTP/1.1")
                 return Send(output, "400 Bad Request", false);
 
-            bool keep = true, validHost = false, android = false, hd = false;
+            bool keep = true, validHost = false, android = false, hd = false, streaming = false;
+            string mode = null;
             for (int i = 1; i < lines.Length; ++i)
             {
                 int colon = lines[i].IndexOf(':');
@@ -434,6 +493,17 @@ namespace GameViewCast
                 {
                     if (hd || value != "1") return Send(output, "400 Bad Request", false);
                     hd = true;
+                }
+                if (name == "x-cast-stream")
+                {
+                    if (streaming || value != "1") return Send(output, "400 Bad Request", false);
+                    streaming = true;
+                }
+                if (name == "x-cast-mode")
+                {
+                    if (mode != null || (value != "fast" && value != "smooth" && value != "balanced" &&
+                        value != "hd" && value != "editor")) return Send(output, "400 Bad Request", false);
+                    mode = value;
                 }
                 if (name == "connection" && value.Equals("close", StringComparison.OrdinalIgnoreCase))
                     keep = false;
@@ -489,8 +559,107 @@ namespace GameViewCast
             int.TryParse(sw, NumberStyles.None, CultureInfo.InvariantCulture, out int width);
             int.TryParse(sh, NumberStyles.None, CultureInfo.InvariantCulture, out int height);
 
+            if (streaming)
+            {
+                if (!android || !hd) return Send(output, "400 Bad Request", false);
+                StreamFrames(client, output, route, id, width, height, mode ?? "smooth");
+                return false;
+            }
             string result = Poll(route, hd, id, since, width, height, out byte[] image, out string headers);
             return !stopped && Send(output, result, keep, image, headers);
+        }
+
+        bool AuthorizeFrame(string route)
+        {
+            if (stopped) return false;
+            if (route == root || route == pairedRoot) return true;
+            if (!Pending() || route != pendingRoot) return false;
+            ReplacePairing(pendingKey, pendingRoot);
+            return true;
+        }
+
+        // One close-delimited HTTP response contains repeated big-endian (flags, size)
+        // pairs followed by the encoded image. Zero-size packets renew an idle lease.
+        void StreamFrames(TcpClient client, Stream output, string route, string id, int width, int height, string mode)
+        {
+            client.SendBufferSize = 64 * 1024;
+            client.SendTimeout = 2000;
+            bool paired = route != root;
+            Viewer viewer = null;
+            lock (gate)
+            {
+                if (AuthorizeFrame(route))
+                {
+                    viewer = RegisterViewer(id, width, height, paired, true);
+                    if (viewer.StreamOrder == 0) viewer.StreamOrder = ++screenOrder;
+                    // Rotation and quality changes open a replacement connection with
+                    // the same viewer ID. Only that connection can renew the lease.
+                    viewer.Stream = client;
+                    viewer.Mode = mode;
+                    Monitor.PulseAll(gate);
+                }
+            }
+            if (viewer == null) { Send(output, "404 Not Found", false); return; }
+            try
+            {
+                Send(output, "200 OK", false, null, "Content-Type: application/x-gameviewcast-stream\r\n" +
+                    "X-Cast-Stream: 1\r\n" + (paired ? "X-Cast-Paired: 1\r\n" : ""), true);
+                bool reported = ValidSize(width, height);
+                byte[] prefix = new byte[8192];
+                int previous = -1;
+                long sent = -1;
+                while (!stopped)
+                {
+                    byte[] image;
+                    int flags;
+                    lock (gate)
+                    {
+                        long deadline = timer.ElapsedMilliseconds + HeartbeatMs;
+                        while (true)
+                        {
+                            if (stopped || viewer.Stream != client || !viewers.Contains(viewer) ||
+                                (paired && route != pairedRoot)) return;
+                            long now = timer.ElapsedMilliseconds;
+                            flags = (InputAllowed(paired) ? 1 : 0) | (frame != null ? 2 : 0) |
+                                (ModeOwner(now) == viewer ? 4 : 0);
+                            image = sent != sequence ? frame : null;
+                            if (image != null || flags != previous || now >= deadline) break;
+                            Monitor.Wait(gate, (int)(deadline - now));
+                        }
+                        previous = flags;
+                        if (image != null) { sent = sequence; flags &= ~2; }
+                    }
+                    // No queue: a slow writer takes the latest frame on its next pass.
+                    // Send the prefix and first bytes together instead of a tiny TCP packet.
+                    int length = image?.Length ?? 0;
+                    prefix[3] = (byte)flags;
+                    prefix[4] = (byte)(length >> 24);
+                    prefix[5] = (byte)(length >> 16);
+                    prefix[6] = (byte)(length >> 8);
+                    prefix[7] = (byte)length;
+                    int first = Math.Min(length, prefix.Length - 8);
+                    if (first > 0) Buffer.BlockCopy(image, 0, prefix, 8, first);
+                    output.Write(prefix, 0, 8 + first);
+                    if (length > first) output.Write(image, first, length - first);
+                    lock (gate)
+                    {
+                        if (viewer.Stream != client || !viewers.Contains(viewer)) return;
+                        viewer.Seen = timer.ElapsedMilliseconds;
+                        if (reported) viewer.ScreenSeen = viewer.Seen;
+                    }
+                }
+            }
+            finally
+            {
+                lock (gate)
+                {
+                    if (viewer.Stream == client)
+                    {
+                        viewer.Stream = null;
+                        Monitor.PulseAll(gate);
+                    }
+                }
+            }
         }
 
         string Poll(string route, bool hd, string id, string since, int width, int height,
@@ -501,17 +670,12 @@ namespace GameViewCast
             bool paired = route != root;
             lock (gate)
             {
-                if (stopped) return "404 Not Found";
-                if (paired && route != pairedRoot)
-                {
-                    if (!Pending() || route != pendingRoot) return "404 Not Found";
-                    ReplacePairing(pendingKey, pendingRoot);
-                }
+                if (!AuthorizeFrame(route)) return "404 Not Found";
                 RegisterViewer(id, width, height, paired, hd);
                 if (frame == null || frameId == since || (!hd && frameRequiresHD)) Monitor.Wait(gate, 1000);
                 if (stopped || (paired && route != pairedRoot)) return "404 Not Found";
                 if (paired) headers += "X-Cast-Paired: 1\r\n";
-                if (inputEnabled) headers += InputHeader;
+                if (InputAllowed(paired)) headers += InputHeader;
                 if (frame == null || (!hd && frameRequiresHD)) return "204 No Content";
                 if (frameId == since)
                 {
@@ -557,9 +721,10 @@ namespace GameViewCast
             return true;
         }
 
-        static bool Send(Stream output, string status, bool keep, byte[] body = null, string headers = "")
+        static bool Send(Stream output, string status, bool keep, byte[] body = null, string headers = "",
+            bool streaming = false)
         {
-            if (status != "204 No Content")
+            if (!streaming && status != "204 No Content")
                 headers += "Content-Length: " + (body?.Length ?? 0).ToString(CultureInfo.InvariantCulture) + "\r\n";
             var bytes = Encoding.ASCII.GetBytes("HTTP/1.1 " + status + "\r\n" + headers +
                 "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\n" +

@@ -14,6 +14,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -28,6 +29,7 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -36,16 +38,37 @@ import android.widget.Toast;
 public final class MainActivity extends Activity implements CastClient.Listener {
     private static final int MATCH = -1, WRAP = -2, SCAN = 3;
     private static final int MINT = 0xff67e4c1, BG = 0xff101820, SUB = 0xffacbdc8, WHITE = 0xfff7fafc;
-    private static final String BINDING = "binding";
+    private static final String BINDING = "binding", PROFILE = "profile", AUTO_TOUCH = "autoTouch";
+    private static final String[] MODES = {"fast", "smooth", "balanced", "hd", "editor"};
+    private static final String[] NAMES = {"极速", "流畅", "均衡", "UI 高清", "跟随电脑"};
+    private static final String[] LIMITS = {"960 px  ·  60 fps", "1280 px  ·  30 fps", "1600 px  ·  30 fps",
+            "4096 px  ·  10 fps  ·  静止无损", "使用 Unity 面板设置"};
     private CastClient client;
     private FrameLayout player, tools;
     private GameSurface surface;
-    private TextView status, size, rotate, fit, touch;
+    private TextView status, size, rotate, fit, touch, quality;
     private boolean resumed, landscape, crop, allowed, operating;
+    private boolean autoTouch, wantsTouch, touchHintShown, streamKnown, streaming, controlsMode;
+    private int mode = 1, drawn, displayFps = -1;
+    private long sampleStart;
     private final Runnable hide = () -> { if (tools != null) tools.setVisibility(View.GONE); };
+    private final Runnable measure = new Runnable() {
+        @Override public void run() {
+            if (player == null || !resumed) return;
+            long now = SystemClock.uptimeMillis();
+            displayFps = Math.round(drawn * 1000f / Math.max(1L, now - sampleStart));
+            drawn = 0;
+            sampleStart = now;
+            if (tools.getVisibility() == View.VISIBLE) updateSize();
+            player.postDelayed(this, 1000);
+        }
+    };
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        String profile = getPreferences(MODE_PRIVATE).getString(PROFILE, "smooth");
+        for (int i = 0; i < MODES.length; i++) if (MODES[i].equals(profile)) mode = i;
+        autoTouch = getPreferences(MODE_PRIVATE).getBoolean(AUTO_TOUCH, true);
         if (Build.VERSION.SDK_INT >= 28) {
             WindowManager.LayoutParams p = getWindow().getAttributes();
             p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
@@ -77,20 +100,24 @@ public final class MainActivity extends Activity implements CastClient.Listener 
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
         if (focused) immerse();
-        else if (surface != null) surface.cancel();
+        if (surface != null) {
+            if (!focused) surface.cancel();
+            syncTouch();
+        }
     }
 
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
         immerse();
-        if (client != null) client.start();
+        if (client != null) startPreview();
     }
 
     @Override protected void onPause() {
         resumed = false;
         if (client != null) {
-            disableTouch();
+            player.removeCallbacks(measure);
+            onPermission(false);
             client.stop();
             status.setText("正在重新连接…");
             status.setVisibility(View.VISIBLE);
@@ -107,7 +134,7 @@ public final class MainActivity extends Activity implements CastClient.Listener 
 
     @Override public void onBackPressed() {
         if (client == null) { super.onBackPressed(); return; }
-        if (operating) { setOperating(false); return; }
+        if (operating) { wantsTouch = false; syncTouch(); return; }
         home();
     }
 
@@ -175,10 +202,11 @@ public final class MainActivity extends Activity implements CastClient.Listener 
             surface.cancel();
             client.stop();
             player.removeCallbacks(hide);
+            player.removeCallbacks(measure);
             client = null;
             player = tools = null;
             surface = null;
-            status = size = rotate = fit = touch = null;
+            status = size = rotate = fit = touch = quality = null;
         }
         landscape = crop = operating = allowed = false;
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
@@ -274,6 +302,9 @@ public final class MainActivity extends Activity implements CastClient.Listener 
     private void connect(String url) {
         if (client != null) return;
         client = new CastClient(url, this);
+        client.setMode(MODES[mode]);
+        wantsTouch = autoTouch;
+        touchHintShown = streamKnown = streaming = controlsMode = false;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         player = new FrameLayout(this);
         player.setBackgroundColor(Color.BLACK);
@@ -291,12 +322,21 @@ public final class MainActivity extends Activity implements CastClient.Listener 
             v.setPadding(left + dp(14), top + dp(14), right + dp(14), bottom + dp(18));
             return insets;
         });
-        tools.addView(button("断开", false, v -> home()), new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP | Gravity.START));
-        size = label("", 13, WHITE, false);
-        size.setPadding(dp(12), dp(9), dp(12), dp(9));
-        size.setBackground(shape(0xcf111b25, 18));
-        size.setVisibility(View.GONE);
-        tools.addView(size, new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP | Gravity.END));
+        LinearLayout top = new LinearLayout(this);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        top.addView(button("断开", false, v -> home()), new LinearLayout.LayoutParams(WRAP, dp(48)));
+        size = label("", 12, WHITE, false);
+        size.setBackground(shape(0xdc111b25, 14));
+        size.setVisibility(View.INVISIBLE);
+        LinearLayout.LayoutParams meter = new LinearLayout.LayoutParams(0, dp(48), 1f);
+        meter.setMargins(dp(8), 0, dp(8), 0);
+        top.addView(size, meter);
+        quality = button("", false, v -> showQuality());
+        quality.setTextSize(14);
+        quality.setTextColor(MINT);
+        updateQuality();
+        top.addView(quality, new LinearLayout.LayoutParams(WRAP, dp(48)));
+        tools.addView(top, new FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP));
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER);
         rotate = button("切换横屏", false, v -> {
@@ -315,8 +355,8 @@ public final class MainActivity extends Activity implements CastClient.Listener 
             showTools();
         });
         touch = button("仅观看", false, v -> {
-            if (allowed) setOperating(!operating);
-            else { toast("请在新版插件勾选「允许手机触控」，进入 Play 后点击 Game 标签。"); showTools(); }
+            if (allowed) { wantsTouch = !operating; syncTouch(); }
+            else { toast("请进入 Play 并聚焦 Game 视图，确认 Unity 已允许此手机触控。"); showTools(); }
         });
         for (TextView control : new TextView[] {rotate, fit, touch}) {
             control.setTextSize(14);
@@ -332,59 +372,149 @@ public final class MainActivity extends Activity implements CastClient.Listener 
         player.addView(status, new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.CENTER));
         setContentView(player);
         immerse();
-        if (resumed) client.start();
+        if (resumed) startPreview();
+    }
+
+    private void startPreview() {
+        drawn = 0;
+        displayFps = -1;
+        sampleStart = SystemClock.uptimeMillis();
+        player.removeCallbacks(measure);
+        player.postDelayed(measure, 1000);
+        client.start();
+    }
+
+    private void updateSize() {
+        Bitmap frame = surface.frame;
+        if (frame == null) return;
+        size.setText(frame.getWidth() + " × " + frame.getHeight() + "\n" +
+                (displayFps < 0 ? "测量中" : displayFps == 0 ? "静止" : displayFps + " fps"));
+        size.setVisibility(View.VISIBLE);
+    }
+
+    @Override public void onStreamState(boolean streaming, boolean controlsMode) {
+        streamKnown = true;
+        this.streaming = streaming;
+        this.controlsMode = controlsMode;
+        updateQuality();
+    }
+
+    private void updateQuality() {
+        if (quality == null) return;
+        String label = streamKnown && !streaming ? "电脑" : streamKnown && !controlsMode ? "跟随" : NAMES[mode];
+        quality.setText("画质 · " + label);
+    }
+
+    private void showQuality() {
+        surface.cancel();
+        player.removeCallbacks(hide);
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(18), dp(14), dp(18), dp(4));
+        String note = streamKnown && !streaming ? "旧版插件仅支持跟随电脑，升级至 1.3.0 后可切换。"
+                : streamKnown && !controlsMode ? "当前跟随主设备。已绑定或首先连接的手机可切换。"
+                : "下方为传输长边和帧率上限，手机布局不变。";
+        column(content, label(note, 13, SUB, false), 0, WRAP);
+        scroll.addView(content, new ScrollView.LayoutParams(MATCH, WRAP));
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("画质与触控")
+                .setView(scroll).setNegativeButton("完成", null).create();
+        for (int i = 0; i < MODES.length; i++) {
+            final int selected = i;
+            boolean active = i == mode;
+            TextView option = button(NAMES[i] + (i == 1 ? "  ·  推荐" : "") + "\n" + LIMITS[i], false, v -> {
+                mode = selected;
+                getPreferences(MODE_PRIVATE).edit().putString(PROFILE, MODES[mode]).apply();
+                updateQuality();
+                client.setMode(MODES[mode]);
+                dialog.dismiss();
+            });
+            option.setTextSize(14);
+            option.setBackground(shape(active ? 0xff21433e : 0xff202d38, 12));
+            if (active) {
+                option.setTextColor(MINT);
+                ((GradientDrawable)option.getBackground()).setStroke(dp(1), MINT);
+            }
+            option.setEnabled(!streamKnown || (streaming && controlsMode));
+            if (!option.isEnabled()) option.setAlpha(.54f);
+            column(content, option, 7, WRAP);
+        }
+        Switch auto = new Switch(this);
+        auto.setText("Play 时自动触控");
+        auto.setTextSize(15);
+        auto.setTextColor(WHITE);
+        auto.setChecked(autoTouch);
+        auto.setOnCheckedChangeListener((button, checked) -> {
+            autoTouch = wantsTouch = checked;
+            getPreferences(MODE_PRIVATE).edit().putBoolean(AUTO_TOUCH, checked).apply();
+        });
+        column(content, auto, 5, 50);
+        dialog.setOnDismissListener(d -> {
+            if (client == null) return;
+            syncTouch();
+            if (!operating) showTools();
+        });
+        dialog.show();
     }
 
     private void showTools() {
         player.removeCallbacks(hide);
+        updateSize();
         tools.setVisibility(View.VISIBLE);
         if (surface.frame != null && status.getVisibility() == View.GONE) player.postDelayed(hide, 3800);
     }
 
-    private void setOperating(boolean enable) {
+    private void syncTouch() {
+        // A Back press changes this connection's intent only. Permission changes,
+        // fullscreen rotation and reconnects must never override that decision.
+        boolean enable = wantsTouch && allowed && resumed && hasWindowFocus()
+                && surface.frame != null && status.getVisibility() == View.GONE;
+        if (enable == operating) return;
         surface.cancel();
-        operating = enable && allowed;
+        operating = enable;
         touch.setText(operating ? "退出触控" : allowed ? "开启触控" : "仅观看");
         if (operating) {
-            toast("已开启触控，按系统返回键退出触控");
+            if (!touchHintShown) {
+                toast("已开启触控，按返回键退出触控并调整画质");
+                touchHintShown = true;
+            }
             hide.run();
         } else showTools();
     }
 
-    private void disableTouch() {
-        allowed = false;
-        if (operating) setOperating(false);
-        touch.setText("仅观看");
-        touch.setTextColor(WHITE);
+    @Override public void onPermission(boolean canTouch) {
+        if (client == null || allowed == canTouch) return;
+        allowed = canTouch;
+        if (!allowed) {
+            surface.cancel();
+            if (!autoTouch) wantsTouch = false;
+        }
+        touch.setText(allowed ? "开启触控" : "仅观看");
+        touch.setTextColor(allowed ? MINT : WHITE);
+        syncTouch();
+        if (!operating) showTools();
     }
 
     @Override public void onFrame(Bitmap bitmap, boolean canTouch) {
         Bitmap prev = surface.frame;
         boolean resized = prev == null || prev.getWidth() != bitmap.getWidth() || prev.getHeight() != bitmap.getHeight();
         surface.frame = bitmap;
+        surface.newFrame = true;
         if (resized) {
             surface.cancel();
             surface.layoutFrame();
-            size.setText(bitmap.getWidth() + " × " + bitmap.getHeight());
-            size.setVisibility(View.VISIBLE);
             if (!operating) showTools();
         } else surface.invalidate();
-        if (canTouch != allowed) {
-            if (canTouch) {
-                allowed = true;
-                touch.setText("开启触控");
-                touch.setTextColor(MINT);
-                showTools();
-            } else disableTouch();
-        }
+        onPermission(canTouch);
+        if (prev == null) syncTouch();
         // Old bitmaps may still be referenced by RenderThread. Let the platform free them.
     }
 
     @Override public void onStatus(String message) {
         status.setText(message);
         status.setVisibility(message.isEmpty() ? View.GONE : View.VISIBLE);
+        syncTouch();
         if (!message.isEmpty()) {
-            if (operating) setOperating(false);
             showTools();
         } else if (!operating && tools.getVisibility() == View.VISIBLE) showTools();
     }
@@ -394,6 +524,7 @@ public final class MainActivity extends Activity implements CastClient.Listener 
         final FrameGeometry geometry = new FrameGeometry();
         final RectF dest = new RectF();
         Bitmap frame;
+        boolean newFrame;
         int pointer = -1, x, y;
 
         GameSurface() { super(MainActivity.this); setClickable(true); }
@@ -411,7 +542,10 @@ public final class MainActivity extends Activity implements CastClient.Listener 
             if (this == surface && client != null && w > 0 && h > 0) client.setScreen(w, h);
         }
         @Override protected void onDraw(Canvas canvas) {
-            if (frame != null) canvas.drawBitmap(frame, null, dest, paint);
+            if (frame != null) {
+                canvas.drawBitmap(frame, null, dest, paint);
+                if (newFrame) { drawn++; newFrame = false; }
+            }
         }
 
         void cancel() {

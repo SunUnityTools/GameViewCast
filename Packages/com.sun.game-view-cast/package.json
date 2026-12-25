@@ -1,9 +1,9 @@
 {
   "name": "com.sun.game-view-cast",
   "displayName": "Game View Cast",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "unity": "6000.0",
-  "description": "Preview the Game view on your LAN in Edit and Play modes. Lossless stills for UI review, Android pairing, and optional single-touch input for the Android viewer in Play mode using Unity Input System. Editor only.",
+  "description": "Preview the Game view on your LAN in Edit and Play modes. Low-latency Android streaming, phone quality controls, lossless UI stills, pairing and single-touch input for the Android viewer in Play mode using Unity Input System. Editor only.",
   "keywords": ["editor", "gameview", "preview", "mobile", "streaming"],
   "dependencies": {
     "com.unity.modules.imageconversion": "1.0.0",
