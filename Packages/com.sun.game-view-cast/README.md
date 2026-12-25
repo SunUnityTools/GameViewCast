@@ -10,7 +10,7 @@
 https://github.com/SunUnityTools/GameViewCast.git?path=/Packages/com.sun.game-view-cast#v1.2.0
 ```
 
-[GameViewCast](https://github.com/SunUnityTools/GameViewCast) 是私有仓库。电脑需安装 Git 并登录有读取权限的账号。请保留 `?path=/Packages/com.sun.game-view-cast` 和 `#v1.2.0`。安装后打开 **Tools → Game View Cast**。
+[GameViewCast](https://github.com/SunUnityTools/GameViewCast) 已公开。电脑需安装 Git，无需登录 GitHub 即可导入，安卓安装包也可直接下载。请保留 `?path=/Packages/com.sun.game-view-cast` 和 `#v1.2.0`。安装后打开 **Tools → Game View Cast**。
 
 ## 安卓高清预览和绑定
 
